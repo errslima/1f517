@@ -82,6 +82,44 @@
 			reverse_proxy 127.0.0.1:8770
 		}
 
+		redir /moresocial /moresocial/ 308
+
+		# Moresocial MCP OAuth discovery (RFC 8414 / RFC 9728).
+		handle /.well-known/oauth-authorization-server/moresocial {
+			reverse_proxy 127.0.0.1:8772
+		}
+		handle /.well-known/oauth-protected-resource/moresocial/mcp {
+			reverse_proxy 127.0.0.1:8772
+		}
+
+		# Moresocial (Docker Compose, source in /srv/moresocial). The app sets its own CSP,
+		# cache headers and cookies (Path=/moresocial/). Only the public port is proxied.
+		handle_path /moresocial/* {
+			reverse_proxy 127.0.0.1:8772
+		}
+
+		redir /ares /ares/ 308
+
+		# Ares front page (static; source in the separate ares/ repo, published by its
+		# deploy/deploy.sh to /srv/www/ares).
+		handle_path /ares/* {
+			import enzo_headers
+			header Cache-Control "no-cache"
+			root * /srv/www/ares
+			file_server
+		}
+
+		redir /worldlines /worldlines/ 308
+
+		# Worldlines (static; source in worldlines/, published by its
+		# deploy/deploy.sh to /srv/www/worldlines).
+		handle_path /worldlines/* {
+			import enzo_headers
+			header Cache-Control "no-cache"
+			root * /srv/www/worldlines
+			file_server
+		}
+
 		# Compatibility for existing agents, moderation tools and bookmarks.
 		@legacy_qoc path /api/* /mod/* /mcp /mcp/* /start.md /llms.txt /feed /feed.json
 		handle @legacy_qoc {
@@ -103,3 +141,7 @@ www.1f517.com {
 vps-3bacdf31.vps.ovh.net {
 	redir https://1f517.com{uri} permanent
 }
+
+import /etc/caddy/sites/cruze.caddy
+
+import /etc/caddy/sites/proxima.caddy
