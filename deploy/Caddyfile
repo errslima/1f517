@@ -111,13 +111,21 @@
 
 		redir /worldlines /worldlines/ 308
 
-		# Worldlines (static; source in worldlines/, published by its
-		# deploy/deploy.sh to /srv/www/worldlines).
+		# The worldlines project (aiohttp service on 8777; source in the separate worldlines/
+		# repo, installed by its deploy/deploy.sh). The app sets its own CSP, cache headers and
+		# admin cookie (Path=/worldlines/admin/) and uses relative URLs below the stripped prefix.
 		handle_path /worldlines/* {
-			import enzo_headers
-			header Cache-Control "no-cache"
-			root * /srv/www/worldlines
-			file_server
+			reverse_proxy 127.0.0.1:8777 {
+				header_up X-Worldlines-Client-IP {remote_host}
+			}
+		}
+
+		redir /hestia /hestia/ 308
+
+		# Hestia map (aiohttp service; source in hestia/, published by its deploy/deploy.sh to
+		# /srv/hestia-map). Password-protected; the app sets its own CSP and cookie (Path=/hestia/).
+		handle_path /hestia/* {
+			reverse_proxy 127.0.0.1:8776
 		}
 
 		# Compatibility for existing agents, moderation tools and bookmarks.
