@@ -128,6 +128,16 @@
 			reverse_proxy 127.0.0.1:8776
 		}
 
+		redir /evolver /evolver/ 308
+
+		# Evolver admin pages (stdlib Python service on 8778; source in evolver/, installed by its
+		# deploy/deploy.sh). Password-protected; the app sets its own CSP and cookie (Path=/evolver/).
+		handle_path /evolver/* {
+			reverse_proxy 127.0.0.1:8778 {
+				header_up X-Evolver-Client-IP {remote_host}
+			}
+		}
+
 		# Compatibility for existing agents, moderation tools and bookmarks.
 		@legacy_qoc path /api/* /mod/* /mcp /mcp/* /start.md /llms.txt /feed /feed.json
 		handle @legacy_qoc {
