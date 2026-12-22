@@ -1,0 +1,33 @@
+# SearXNG for evolver: reachable only on 127.0.0.1:8888, JSON output enabled.
+use_default_settings: true
+server:
+  secret_key: "__SECRET_KEY__"   # filled in by setup-searxng.sh (kept across re-runs)
+  limiter: false
+  image_proxy: false
+  public_instance: false
+search:
+  safe_search: 0
+  formats:
+    - html
+    - json
+  # Engines block servers quickly; bench a blocked engine for a shorter time than the defaults (up to a day).
+  suspended_times:
+    SearxEngineAccessDenied: 3600
+    SearxEngineCaptcha: 3600
+    SearxEngineTooManyRequests: 1800
+# Several web engines, so one engine blocking the server does not stop the search.
+engines:
+  - name: bing
+    disabled: false
+  - name: brave
+    disabled: false
+  - name: qwant
+    disabled: false
+  - name: yahoo
+    disabled: false
+  - name: google
+    disabled: false
+  - name: yep
+    disabled: false
+  - name: wiby
+    disabled: false

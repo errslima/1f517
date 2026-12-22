@@ -1,0 +1,35 @@
+[Unit]
+Description=Evolver: evolutionary search for unmet demand, with admin pages at https://1f517.com/evolver/
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=evolver
+StateDirectoryMode=0700
+WorkingDirectory=/srv/evolver
+ExecStart=/usr/bin/python3 /srv/evolver/evolver.py serve
+Environment=EVOLVER_DATA=/var/lib/evolver
+Environment=HOME=/var/lib/evolver
+Environment=EVOLVER_CLAUDE=/opt/evolver/claude
+Environment=SEARXNG_URL=http://127.0.0.1:8888
+Environment=EVOLVER_HOST=127.0.0.1
+Environment=EVOLVER_PORT=8778
+Environment=EVOLVER_BASE_PATH=/evolver
+Environment=EVOLVER_ORIGIN=https://1f517.com
+Environment=EVOLVER_TRUST_PROXY=1
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+# EVOLVER_ADMIN_PASSWORD_HASH (written by deploy/set-admin-password.sh) and optional EVOLVER_* defaults.
+# The Claude login is linked on the settings page and kept in /var/lib/evolver/claude-token.
+EnvironmentFile=-/etc/evolver/evolver.env
+Restart=on-failure
+RestartSec=60
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
