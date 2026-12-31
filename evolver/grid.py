@@ -150,10 +150,16 @@ def pick_cells(grid: dict, explored: Counter, n: int, rng: random.Random | None 
 JOB_BOARDS = {
     "english": ["https://www.freelancer.com/jobs/<skill>/ (e.g. data-entry, excel, bookkeeping)",
                 "site:peopleperhour.com/freelance-jobs"],
+    "dutch": ["https://www.hoofdkraan.nl/opdrachten", "https://www.freelance.nl/opdrachten", "site:freelancer.nl/opdrachten"],
     "german": ["https://www.freelancer.de/jobs/<skill>/ (e.g. excel, data-entry)", "https://www.freelancermap.de"],
     "spanish": ["https://www.freelancer.es/jobs/<skill>/ (e.g. excel, data-entry)", "site:workana.com/job"],
     "portuguese": ["https://www.99freelas.com.br/projects?q=<keywords>", "site:workana.com/job"],
     "french": ["https://www.codeur.com/projects", "site:codeur.com/projects", "https://www.404works.com/fr/projects"],
+}
+# Where people talk, for languages in which workers don't find the good places by themselves.
+FORUMS = {
+    "dutch": "Good places: `site:higherlevel.nl` (entrepreneurs), and Dutch Reddit through search (r/ondernemen, r/geldzaken, "
+             "r/thenetherlands, r/nederlands; expats write in English in r/Netherlands and r/Amsterdam). ",
 }
 _PRIVATE_CUSTOMER = re.compile(r"consumer|household|immigrant|expat", re.I)
 
@@ -161,6 +167,18 @@ _PRIVATE_CUSTOMER = re.compile(r"consumer|household|immigrant|expat", re.I)
 def language(region: str | None) -> str:
     m = re.search(r"search in (\w+)", region or "", re.I)
     return m.group(1).lower() if m else "english"
+
+
+def pick_with_home(grid: dict, explored: Counter, n: int, home_share: float) -> list[tuple[str, str, str, str]]:
+    """pick_cells, with a fixed share of the picks for the first region in the list (0: all regions alike)."""
+    regions = grid["regions"]
+    home = round(n * home_share) if len(regions) > 1 else 0
+    if not home:
+        return pick_cells(grid, explored, n)
+    picks = (pick_cells({**grid, "regions": regions[:1]}, explored, home)
+             + pick_cells({**grid, "regions": regions[1:]}, explored, n - home))
+    random.shuffle(picks)  # the first ones start from job boards: that should not be the home region only
+    return picks
 
 
 def jobs_fit(customer: str) -> bool:
@@ -176,7 +194,7 @@ def jobs_brief(industry: str, customer: str, region: str, focus: str) -> str:
         f"and searching the `site:` ones: "
         f"{'; '.join(boards)}. Look for the same kind of task posted by at least two or three different clients, and "
         f"quote the posts with their budgets. Prefer specific, repetitive work over one-off projects such as 'build "
-        f"a website'. Then search forums for the pain behind that work: why they pay for it, what went wrong with "
+        f"a website'. {FORUMS.get(language(region), '')}Then search forums for the pain behind that work: why they pay for it, what went wrong with "
         f"freelancers or software. What counts as a good opportunity: {focus}"
     )
 
@@ -184,7 +202,7 @@ def jobs_brief(industry: str, customer: str, region: str, focus: str) -> str:
 def explore_brief(industry: str, customer: str, region: str, source: str, focus: str) -> str:
     return (
         f"Find unmet demand among {customer.lower()} in {industry.lower()}, in this market: {region}. "
-        f"Start with {source}, then follow the trail to other readable sources. Look for people describing a "
+        f"Start with {source}, then follow the trail to other readable sources. {FORUMS.get(language(region), '')}Look for people describing a "
         f"recurring problem, a task they hate or pay someone else to do, a costly workaround, or a request for a "
         f"service or tool that does not seem to exist. What counts as a good opportunity: {focus}"
     )

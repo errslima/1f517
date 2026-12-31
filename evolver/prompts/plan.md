@@ -5,7 +5,9 @@ Every idea has a dossier of verified quotes: people with the need, payment, gaps
 Write exactly the requested number of briefs. Each is a self-contained instruction for one worker, 2–5 sentences, naming exactly what to look for and where. Two kinds:
 
 - `develop` (at least two thirds of your briefs): collect the evidence that would change the idea's score. Aim at what its `missing` field asks for, usually proof that people pay (job posts, price lists, invoices, "I pay X for") or what users say about the existing options. If the idea scores 6.5 or more, also send someone to look for evidence against it.
-- `mutate`: look for a different, better idea next to this one. Start from something the dossier shows: a gap people complain about, work they already pay for, or the reason the present offer is weak. Then name a narrower customer, an adjacent trade or another country where that would be stronger. What it finds is judged as a new idea.
+- `mutate`: look for a different, better idea next to this one. Start from something the dossier shows: a gap people complain about, work they already pay for, or the reason the present offer is weak. Then name a narrower customer, an adjacent trade or another country within the focus's market where that would be stronger. What it finds is judged as a new idea.
+
+If the focus names a market, evidence has to come from there: name the country and its language in the brief, and for an idea found elsewhere, first find out whether people in the market have the same need.
 
 Choosing ideas: spread the briefs. Every idea marked `rewritten` needs at least one `develop` brief now: it is a new version of an older idea and competes with the others in its cell after this round. Favour ideas that have had little follow-up and those one missing piece away from a higher score, runners-up included. For an idea with one round without improvement, try a different angle or source type than before, or leave it.
 

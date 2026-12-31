@@ -529,6 +529,7 @@ findings already placed keep their labels (labels no longer listed show up as â€
 <div class="row">
 <label>Workers building on ideas (%) <input type="number" name="exploit_share" min="0" max="90" step="5" value="{round(float(s['exploit_share']) * 100)}"></label>
 <label>Exploring workers that start from job boards (%) <input type="number" name="jobs_share" min="0" max="100" step="5" value="{round(float(s['jobs_share']) * 100)}"></label>
+<label>Exploring workers for the first region in the list (%, 0 = all regions alike) <input type="number" name="home_share" min="0" max="100" step="5" value="{round(float(s['home_share']) * 100)}"></label>
 <label>Minimum score to enter the pool <input type="number" name="min_elite_score" min="0" max="10" step="0.5" value="{float(s['min_elite_score']):g}"></label>
 <label>Ideas per cell <input type="number" name="ideas_per_cell" min="1" max="10" value="{s['ideas_per_cell']}"></label>
 <label>Rounds without improvement before an idea rests <input type="number" name="rest_after" min="1" max="20" value="{s['rest_after']}"></label>
@@ -577,6 +578,7 @@ def action_grid(form: dict) -> tuple[str, str]:
     try:
         exploit = min(90, max(0, float(form.get("exploit_share", "40")))) / 100
         jobs_share = min(100, max(0, float(form.get("jobs_share", "35")))) / 100
+        home_share = min(100, max(0, float(form.get("home_share", "0")))) / 100
         min_score = min(10.0, max(0.0, float(form.get("min_elite_score", "5"))))
         per_cell = min(10, max(1, int(form.get("ideas_per_cell", "3"))))
         rest_after = min(20, max(1, int(form.get("rest_after", "2"))))
@@ -584,7 +586,7 @@ def action_grid(form: dict) -> tuple[str, str]:
         return "", "Those numbers did not look right."
     conn = evolver.db()
     try:
-        evolver.save_settings(conn, {"grid": gridlib.normalize(lists), "exploit_share": exploit, "jobs_share": jobs_share, "min_elite_score": min_score,
+        evolver.save_settings(conn, {"grid": gridlib.normalize(lists), "exploit_share": exploit, "jobs_share": jobs_share, "home_share": home_share, "min_elite_score": min_score,
                                      "ideas_per_cell": per_cell, "rest_after": rest_after})
     finally:
         conn.close()

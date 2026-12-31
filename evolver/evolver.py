@@ -76,6 +76,7 @@ SETTINGS_DEFAULTS = {
     "paused": False,
     "grid": gridlib.DEFAULT_GRID,
     "exploit_share": 0.4,      # share of each generation's workers that build on ideas (the rest explore)
+    "home_share": 0.0,         # share of the exploring workers for the first region in the grid (0: all regions alike)
     "min_elite_score": 5.0,    # a finding needs at least this score to enter the idea pool
     "ideas_per_cell": 3,       # how many different ideas an industry × customer cell can hold
     "jobs_share": 0.35,        # share of the exploring workers that start from paid jobs on job boards
@@ -764,7 +765,7 @@ def plan_generation(conn, generation: int) -> None:
     for r in conn.execute("SELECT industry, customer, region, COUNT(*) n FROM briefs WHERE industry IS NOT NULL"
                           " AND status NOT IN ('void', 'failed') GROUP BY industry, customer, region"):
         explored[(r["industry"], r["customer"], r["region"])] = r["n"]
-    cells = gridlib.pick_cells(grid, explored, n - len(exploit))
+    cells = gridlib.pick_with_home(grid, explored, n - len(exploit), float(settings["home_share"]))
     jobs = [cell for cell in cells if gridlib.jobs_fit(cell[1])][:round(len(cells) * float(settings["jobs_share"]))]
     explore = [("jobs", "[]", gridlib.jobs_brief(i, c, r, settings["focus"]), i, c, r, "job boards")
                if (i, c, r, src) in jobs else

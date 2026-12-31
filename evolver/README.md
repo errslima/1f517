@@ -18,6 +18,8 @@ Each worker gets at most 5 searches, so that it reads pages instead of piling up
 
 **Is it working?** The generations table shows the average score of the ten best ideas after each generation. It should rise.
 
+To keep the search to one market, name it in the focus and list its regions in the grid. The judge then caps ideas that depend on another country's rules at 4, below the pool's minimum, and ideas without evidence from the market at 6. The first region in the list can get a fixed share of the exploring workers.
+
 The grid lists, the exploit share, the minimum score, the share that starts from job boards, the ideas per cell and the rounds before resting are edited on the settings page; the dashboard shows the grid as a heatmap.
 
 It runs on a Claude subscription through the Claude Code CLI. When the plan's usage limit is reached, it sleeps until the reset time and resumes where it stopped. Everything is stored in SQLite.

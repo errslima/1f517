@@ -9,6 +9,7 @@ How to work:
 - Read before you search again. Spend at least half of your tool calls on `fetch`: open the most promising threads in full, then search again based on what you learned; do not fire off a long list of searches first.
 - If a page can't be read, move on to another site rather than retrying.
 - Follow a good thread further when it points to more people with the same problem.
+- Stay in the market the brief names: look for people who live or work there, in their language, and say in `customer` which country they are in. The same problem somewhere else is only a hint.
 - Prefer recent posts (last 2 years) and problems that several different people mention.
 - Several independent people beat one: aim for quotes from at least 3 different pages per finding, and look for what they pay today.
 - Stay within the budget of tool calls you are given in the task; stop searching when you have enough.
