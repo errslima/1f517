@@ -88,6 +88,10 @@ DOSSIER_QUOTES = 40        # most new quotes weighed per idea in one review
 REVIEW_IDEAS, REVIEW_QUOTES = 8, 120  # size of one dossier review call
 RESHAPE_BATCH = 5          # ideas per reshaping call
 RESHAPE_TOLERANCE = 0.5    # a rewritten idea replaces the old one if it scores at most this much lower
+FIRST_ROUND_BRIEF = (      # for a rewritten idea, if the planner writes none
+    "This idea was just rewritten around a gap in its evidence and has had no research of its own yet. Find out whether the "
+    "need holds in its new form: people with exactly this problem, what they pay for it today (job posts, price lists, 'I pay "
+    "X for'), and what they say about the options they have. Look for evidence against it too.")
 SEARCH_BUDGET = int(os.environ.get("EVOLVER_SEARCH_BUDGET", "5"))  # searches per worker
 SEARCH_CHECK_SECONDS = 300 # how long a check of the search service stays valid
 SEARCH_RECHECK_SECONDS = 600  # the same, once it has stopped answering
@@ -688,13 +692,15 @@ def planning_entry(conn, row: sqlite3.Row) -> dict:
     out["follow_up_briefs_so_far"] = conn.execute(
         "SELECT COUNT(*) FROM briefs b, json_each(b.parents) p WHERE p.value=? AND b.status='done'", (row["id"],)).fetchone()[0]
     out["rounds_without_improvement"] = row["stalled"]
+    if on_trial(row):
+        out["rewritten"] = "needs its first round of research now"
     return out
 
 
 def planning_pool(conn, active: list[sqlite3.Row]) -> list[dict]:
-    """The strongest ideas, plus those of the rest that have had the least follow-up."""
+    """The strongest ideas, plus those of the rest that have had the least follow-up, rewritten ones first."""
     entries = [planning_entry(conn, r) for r in active]
-    rest = sorted(entries[PLAN_BEST:], key=lambda x: (x["follow_up_briefs_so_far"], -x["score"]))
+    rest = sorted(entries[PLAN_BEST:], key=lambda x: ("rewritten" not in x, x["follow_up_briefs_so_far"], -x["score"]))
     return entries[:PLAN_BEST] + rest[:PLAN_FRESH]
 
 
@@ -729,6 +735,7 @@ def plan_generation(conn, generation: int) -> None:
         assessment = str(reply.get("assessment") or "")[:2000] or None
         by_id = {r["id"]: r for r in active}
         per_idea: Counter = Counter()
+        developed = set()
         for b in (reply.get("briefs") or [])[:k]:
             if not isinstance(b, dict) or not str(b.get("brief") or "").strip():
                 continue
@@ -737,9 +744,15 @@ def plan_generation(conn, generation: int) -> None:
                 continue  # its worker explores a new cell instead
             per_idea[parents[0]] += 1
             kind = b.get("kind") if b.get("kind") in ("develop", "mutate") else "mutate"
+            if kind == "develop":
+                developed.add(parents[0])
             first = by_id[parents[0]]
             exploit.append((kind, json.dumps(parents), str(b["brief"]).strip(),
                             first["industry"], first["customer_type"], first["region"], None))
+        # A rewritten idea the planner passed over gets its round all the same, in place of the last briefs written.
+        missed = [("develop", json.dumps([r["id"]]), FIRST_ROUND_BRIEF, r["industry"], r["customer_type"], r["region"], None)
+                  for r in active if on_trial(r) and r["id"] not in developed][:k]
+        exploit = missed + exploit[:k - len(missed)]
     explored = Counter()
     for r in conn.execute("SELECT industry, customer, region, COUNT(*) n FROM briefs WHERE industry IS NOT NULL"
                           " AND status NOT IN ('void', 'failed') GROUP BY industry, customer, region"):
@@ -791,21 +804,56 @@ def apply_judgment(conn, row, result: dict, grid: dict, min_score: float, per_ce
     if score < min_score:
         conn.execute("UPDATE findings SET status='dropped' WHERE id=?", (row["id"],))
         return "dropped"
-    rivals = conn.execute("SELECT id, score FROM findings WHERE status='elite' AND id != ? AND industry=? AND customer_type=?"
-                          " AND stalled < ? ORDER BY score, id DESC", (row["id"], industry, customer, rest_after)).fetchall()
-    if len(rivals) >= per_cell:
-        if score <= rivals[0]["score"]:
-            conn.execute("UPDATE findings SET status='dropped', reason=? WHERE id=?",
-                         (f"{reason} (cell full: {len(rivals)} better ideas)", row["id"]))
-            return "dropped"
-        conn.execute("UPDATE findings SET status='superseded', reason=COALESCE(reason, '') || ? WHERE id=?",
-                     (f" (pushed out of its cell by #{row['id']})", rivals[0]["id"]))
     conn.execute("UPDATE findings SET status='elite' WHERE id=?", (row["id"],))
-    return "elite"
+    # A rewritten idea first gets a round of research; settle_trials then lets it compete.
+    return "elite" if is_reshaped(row) or take_place(conn, row["id"], per_cell, rest_after) else "dropped"
+
+
+def take_place(conn, idea: int, per_cell: int, rest_after: int) -> bool:
+    """Let an idea compete for a place in its cell: in a full cell the weakest idea goes, which may be this one.
+    Resting ideas and rewritten ideas that have not had their round of research do not take up a place."""
+    row = conn.execute("SELECT * FROM findings WHERE id=?", (idea,)).fetchone()
+    rivals = [r for r in conn.execute(
+        "SELECT * FROM findings WHERE status='elite' AND id != ? AND industry=? AND customer_type=? AND stalled < ?"
+        " ORDER BY score, id DESC", (idea, row["industry"], row["customer_type"], rest_after)) if not on_trial(r)]
+    if len(rivals) < per_cell:
+        return True
+    if row["score"] <= rivals[0]["score"]:
+        conn.execute("UPDATE findings SET status='dropped', reason=COALESCE(reason, '') || ? WHERE id=?",
+                     (f" (cell full: {len(rivals)} better ideas)", idea))
+        return False
+    conn.execute("UPDATE findings SET status='superseded', reason=COALESCE(reason, '') || ? WHERE id=?",
+                 (f" (pushed out of its cell by #{idea})", rivals[0]["id"]))
+    return True
 
 
 def is_reshaped(row) -> bool:
     return row["brief_id"] is None and (row["parents"] or "[]") != "[]"
+
+
+def on_trial(row) -> bool:
+    """A rewritten idea whose first round of research has not been counted yet."""
+    return is_reshaped(row) and row["reviewed_gen"] is None
+
+
+def settle_trials(conn, generation: int, per_cell: int, rest_after: int) -> None:
+    """Rewritten ideas whose first round of research was this generation's now compete for a place in their cell.
+    If one does not make it, the version it was written from comes back (still resting). Safe to run twice."""
+    ended = conn.execute(
+        "SELECT * FROM findings f WHERE brief_id IS NULL AND COALESCE(parents, '[]') != '[]' AND reviewed_gen=?"
+        " AND NOT EXISTS (SELECT 1 FROM briefs b WHERE b.kind='develop' AND b.status='done' AND b.generation < ?"
+        " AND json_extract(b.parents, '$[0]')=f.id) ORDER BY score DESC, id", (generation, generation)).fetchall()
+    for row in ended:
+        status = conn.execute("SELECT status FROM findings WHERE id=?", (row["id"],)).fetchone()[0]
+        if status == "elite" and row["stalled"] < rest_after:
+            take_place(conn, row["id"], per_cell, rest_after)
+    lost = [r for r in ended if conn.execute("SELECT status FROM findings WHERE id=?", (r["id"],)).fetchone()[0]
+            in ("dropped", "superseded")]
+    for row in lost:
+        conn.executemany("UPDATE findings SET status='elite' WHERE id=? AND status='reshaped'",
+                         [(p,) for p in json.loads(row["parents"])])
+    if ended:
+        log(f"gen {generation}: {len(ended)} rewritten ideas had their round of research; {len(ended) - len(lost)} stay")
 
 
 def settle_reshaped(conn, new_id: int, outcome: str) -> None:
@@ -972,6 +1020,7 @@ def review_dossiers(conn, generation: int) -> None:
         for idea in worked:
             conn.execute("UPDATE findings SET stalled=stalled+1, reviewed_gen=? WHERE id=? AND status='elite'"
                          " AND COALESCE(reviewed_gen, 0) < ?", (generation, idea, generation))
+        settle_trials(conn, generation, max(1, int(settings["ideas_per_cell"])), int(settings["rest_after"]))
     resting = conn.execute("SELECT COUNT(*) FROM findings WHERE status='elite' AND stalled >= ?",
                            (int(settings["rest_after"]),)).fetchone()[0]
     log(f"gen {generation}: reviewed {sum(outcomes.values())} dossiers: {outcomes['up']} up, {outcomes['same']} unchanged, "
