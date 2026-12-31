@@ -10,6 +10,7 @@ Run by Claude Code through --mcp-config; also imported by evolver.py for quote v
 
 from __future__ import annotations
 
+import fcntl
 import ipaddress
 import json
 import os
@@ -27,6 +28,8 @@ from html.parser import HTMLParser
 SEARCH_URL = os.environ.get("EVOLVER_SEARCH_URL", "https://api.keenable.ai/v1/search").rstrip("/")
 SEARCH_KEY_FILE = os.environ.get("EVOLVER_SEARCH_KEY_FILE")  # optional; saved on the settings page
 SEARCH_BUDGET = int(os.environ.get("EVOLVER_SEARCH_BUDGET", "0"))  # searches per worker; 0 = no limit
+SEARCH_PACE_FILE = os.environ.get("EVOLVER_SEARCH_PACE_FILE")  # shared by all workers, to stay under the limit below
+SEARCH_GAP = 0.125  # seconds between two searches: at most 9 in any second, even when some arrive late (10 are allowed)
 SEEN_FILE = os.environ.get("EVOLVER_SEEN_FILE")  # the text of this worker's search results, to check quotes against
 TOOL_LOG = os.environ.get("EVOLVER_TOOL_LOG")
 SITES_FILE = os.environ.get("EVOLVER_SITES_FILE")  # {"unreadable": [hosts]}, learned from the tool log by evolver.py
@@ -260,12 +263,37 @@ def search_key() -> str | None:
         return None
 
 
+def _wait_turn() -> None:
+    """Keep all workers together under the service's limit: each request books the next free slot."""
+    if not SEARCH_PACE_FILE:
+        return
+    try:
+        with open(SEARCH_PACE_FILE, "a+", encoding="utf-8") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)  # released when the file closes
+            f.seek(0)
+            try:
+                last = float(f.read())
+            except ValueError:
+                last = 0.0
+            now = time.time()
+            slot = max(now, last + SEARCH_GAP)
+            if slot > now + 60:  # the clock was set back
+                slot = now
+            f.truncate(0)
+            f.write(repr(slot))
+    except OSError:
+        return
+    if slot > now:
+        time.sleep(slot - now)
+
+
 def _ask_service(body: dict, key: str | None, retries: int, timeout: float) -> dict:
     headers = {"Content-Type": "application/json", "User-Agent": CLIENT,
                **({"X-API-Key": key} if key else {"X-Keenable-Title": CLIENT})}
     url = SEARCH_URL + ("" if key else "/public")
     problem = ""
     for wait in (*(1.0, 3.0, 6.0)[:retries], None):
+        _wait_turn()
         try:
             with urllib.request.urlopen(urllib.request.Request(url, json.dumps(body).encode(), headers), timeout=timeout) as resp:
                 return json.load(resp)

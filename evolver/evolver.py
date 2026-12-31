@@ -277,6 +277,7 @@ def run_claude(conn, role: str, model: str, system: str, prompt: str, *, web_too
             "args": [str(ROOT / "webtools.py")],
             "env": {"EVOLVER_TOOL_LOG": str(DATA / "tools.log"), "EVOLVER_SITES_FILE": str(DATA / "sites.json"),
                     "EVOLVER_SEARCH_KEY_FILE": str(DATA / SEARCH_KEY), "EVOLVER_SEARCH_BUDGET": str(SEARCH_BUDGET),
+                    "EVOLVER_SEARCH_PACE_FILE": str(DATA / SEARCH_PACE),
                     "EVOLVER_SEEN_FILE": str(seen_file(brief)), "EVOLVER_SEARCH": "0" if own_search else "1",
                     "EVOLVER_HN": "1" if hn else "0", "EVOLVER_BRIEF": str(brief or "")},
         }}}
@@ -489,6 +490,7 @@ def read_reply(conn, text: str) -> dict:
 # --- web search: the search service, or Claude's own search when the service refuses ---------------
 
 SEARCH_KEY = "search-key"  # file in the data directory with the optional API key
+SEARCH_PACE = "search.pace"  # when the last search was sent, shared by all workers
 
 # How each kind of search works, for the workers' instructions.
 SEARCH_HELP = {
@@ -500,6 +502,9 @@ SEARCH_HELP = {
               "To search certain sites, pass `allowed_domains`. Leave out Reddit, Stack Exchange, Trustpilot, G2, Capterra, "
               "Upwork and Facebook: `fetch` cannot open them.",
 }
+
+# This process asks the service too (health check, trying a new key): with the same key and pace as the workers.
+webtools.SEARCH_KEY_FILE, webtools.SEARCH_PACE_FILE = str(DATA / SEARCH_KEY), str(DATA / SEARCH_PACE)
 
 SERVICE = {"at": 0.0, "problem": ""}  # when the search service was last asked, and why it cannot be used
 _service_lock = threading.Lock()
@@ -749,10 +754,12 @@ def plan_generation(conn, generation: int) -> None:
             first = by_id[parents[0]]
             exploit.append((kind, json.dumps(parents), str(b["brief"]).strip(),
                             first["industry"], first["customer_type"], first["region"], None))
-        # A rewritten idea the planner passed over gets its round all the same, in place of the last briefs written.
-        missed = [("develop", json.dumps([r["id"]]), FIRST_ROUND_BRIEF, r["industry"], r["customer_type"], r["region"], None)
-                  for r in active if on_trial(r) and r["id"] not in developed][:k]
-        exploit = missed + exploit[:k - len(missed)]
+        # A rewritten idea the planner passed over gets its round all the same, in place of the last briefs for other ideas.
+        trials = {r["id"] for r in active if on_trial(r)}
+        exploit += [("develop", json.dumps([r["id"]]), FIRST_ROUND_BRIEF, r["industry"], r["customer_type"], r["region"], None)
+                    for r in active if r["id"] in trials - developed]
+        exploit.sort(key=lambda b: not (b[0] == "develop" and json.loads(b[1])[0] in trials))
+        exploit = exploit[:k]
     explored = Counter()
     for r in conn.execute("SELECT industry, customer, region, COUNT(*) n FROM briefs WHERE industry IS NOT NULL"
                           " AND status NOT IN ('void', 'failed') GROUP BY industry, customer, region"):
