@@ -14,6 +14,7 @@ import hmac
 import html
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -205,7 +206,8 @@ def heatmap(conn, grid: dict) -> str:
         if (ind, cus) not in best or (r["score"] or 0) > (best[(ind, cus)]["score"] or 0):
             best[(ind, cus)] = r
     explored = {}
-    for r in conn.execute("SELECT industry, customer, COUNT(*) n FROM briefs WHERE industry IS NOT NULL GROUP BY 1, 2"):
+    for r in conn.execute("SELECT industry, customer, COUNT(*) n FROM briefs WHERE industry IS NOT NULL"
+                          " AND status NOT IN ('void', 'failed') GROUP BY 1, 2"):
         ind = r["industry"] if r["industry"] in rows else gridlib.OTHER
         cus = r["customer"] if r["customer"] in cols else gridlib.OTHER
         explored[(ind, cus)] = explored.get((ind, cus), 0) + r["n"]
@@ -298,6 +300,7 @@ def page_dashboard() -> str:
     status = f"""<section class="card status {phase_class}">
 <div><span class="label">Now</span><strong>{e(st['phase'])}</strong> {e(st.get('detail') or '')}{until}{login_note}</div>
 <div class="muted">since {when(st.get('since'))} · Claude {'linked' if linked else 'not linked'} ·
+searching with {"Claude's own search, because Keenable does not answer" if evolver.SERVICE['problem'] else 'Keenable'} ·
 {settings['briefs_per_gen']} workers per generation, every {settings['interval_min']:g} min</div></section>"""
 
     call_map = {c["role"]: c for c in calls}
@@ -366,6 +369,7 @@ def page_dashboard() -> str:
 
 def page_finding(fid: int) -> str | None:
     import evolver
+    import webtools
     conn = evolver.db()
     try:
         r = conn.execute("SELECT * FROM findings WHERE id=?", (fid,)).fetchone()
@@ -387,9 +391,11 @@ def page_finding(fid: int) -> str | None:
     fields = cell + "".join(f"<dt>{label}</dt><dd>{e(d.get(key))}</dd>" for label, key in [
         ("Customer", "customer"), ("Pain", "pain"), ("Current workaround", "current_workaround"),
         ("Willingness to pay", "willingness_to_pay"), ("Service idea", "service_idea")] if d.get(key))
+    def how(link):
+        return " in the search result" if webtools.is_unreadable(webtools.host_of(link)) else ""
     quotes = "".join(
         f'<li class="{e(q["status"])}"><blockquote>{e(q["quote"])}</blockquote>'
-        f'<div class="small">{"✓ verified" if q["status"] == "verified" else "✗ " + e(q["status"])} · '
+        f'<div class="small">{"✓ verified" + how(q["url"]) if q["status"] == "verified" else "✗ " + e(q["status"])} · '
         f'{safe_link(q["url"], q["url"])}</div></li>'
         for q in json.loads(r["verification"] or "[]"))
 
@@ -397,9 +403,12 @@ def page_finding(fid: int) -> str | None:
         return ", ".join(f'<a href="{url(f"finding/{x["id"]}")}">#{x["id"]} {e(json.loads(x["data"]).get("title"))}</a>'
                          for x in rows) or "–"
     status = {"elite": "resting" if r["stalled"] >= rest_after else "active", "superseded": "pushed out of its cell",
+              "reshaped": "replaced by a rewritten version", "retired": "retired",
               "new": "not judged yet", "requeue": "waiting to be judged again"}
     if r["merged_into"]:
         merged = f' · merged into <a href="{url(f"finding/{r["merged_into"]}")}">#{r["merged_into"]}</a>'
+    elif (r["reshape"] or "").isdigit():
+        merged = f' · rewritten as <a href="{url(f"finding/{r["reshape"]}")}">#{r["reshape"]}</a>'
     else:
         merged = ""
     notes = json.loads(r["dossier"] or "{}")
@@ -412,7 +421,8 @@ def page_finding(fid: int) -> str | None:
     for key, label in (("need", "People with the need"), ("payment", "Payment"), ("gap", "Gaps in existing options"),
                        ("against", "Evidence against")):
         items = "".join(f'<li class="verified"><blockquote>{e(q["quote"])}</blockquote><div class="small">'
-                        f'{safe_link(q["url"], q["url"])}</div></li>' for q in dossier if q["verdict"] == key)
+                        f'{"verified" + how(q["url"]) + " · " if how(q["url"]) else ""}{safe_link(q["url"], q["url"])}</div></li>'
+                        for q in dossier if q["verdict"] == key)
         if items:
             dossier_html += f'<h3>{label}</h3><ul class="quotes">{items}</ul>'
     body = f"""<p><a href="{url()}">← Dashboard</a></p>
@@ -428,6 +438,26 @@ def page_finding(fid: int) -> str | None:
 {f'<h2>Worker brief <span class="muted">· {e(brief["kind"])}</span></h2><p class="small">{e(brief["brief"])}</p>' if brief else ''}
 </section>"""
     return layout(d.get("title") or "Finding", body, "dashboard")
+
+
+def search_card() -> str:
+    import evolver
+    problem = evolver.SERVICE["problem"]
+    has_key = (evolver.DATA / evolver.SEARCH_KEY).exists()
+    day, month = evolver.count_searches(86400), evolver.count_searches(30 * 86400)
+    state = (f"""<p class="error">Keenable does not answer: {e(problem)} Workers search with Claude's own search instead. That
+uses more of your plan's limits, so the rest between generations is {evolver.BACKUP_REST} times longer until Keenable answers again.</p>""" if problem else f"""<p>Workers search with Keenable, a free search service, {
+"with your API key: 100,000 searches a month" if has_key else "without a key: up to 1,000 searches an hour, and a monthly limit it does not publish"}.
+If it stops answering, they switch to Claude's own search. That uses more of your plan's limits, so the rest between
+generations is then {evolver.BACKUP_REST} times longer.</p>""")
+    own = f" and {month['claude']} with Claude" if month["claude"] else ""
+    return f"""<section class="card"><h2>Web search</h2>{state}
+<p class="muted small">{day['keenable']} searches with Keenable in the last 24 hours; {month['keenable']}{own} in the last 30 days.</p>
+<form method="post" action="{url('search/key')}" class="inline">
+<input name="key" type="password" placeholder="{'Replace the Keenable API key' if has_key else 'Paste a Keenable API key'}" required autocomplete="off" spellcheck="false">
+<button>Save key</button></form>
+<p class="muted small">A free key needs an account at {safe_link('https://app.keenable.ai/signup', 'keenable.ai')}, no payment card. It is kept on this server only.</p>
+{f'<form method="post" action="{url("search/key/remove")}"><button class="link">Remove the key</button></form>' if has_key else ''}</section>"""
 
 
 def page_settings(message: str = "", error: str = "") -> str:
@@ -473,6 +503,7 @@ def page_settings(message: str = "", error: str = "") -> str:
     paused = s["paused"]
     body = f"""<h1>Settings</h1>{flash}
 <section class="card"><h2>Claude subscription</h2>{claude_html}</section>
+{search_card()}
 <section class="card"><h2>Evolution</h2>
 <form method="post" action="{url('settings')}" class="stack">
 <label>Focus <span class="muted small">What kind of demand counts. The judge scores against this; it applies from the next generation.</span>
@@ -497,6 +528,7 @@ findings already placed keep their labels (labels no longer listed show up as �
 </div>
 <div class="row">
 <label>Workers building on ideas (%) <input type="number" name="exploit_share" min="0" max="90" step="5" value="{round(float(s['exploit_share']) * 100)}"></label>
+<label>Exploring workers that start from job boards (%) <input type="number" name="jobs_share" min="0" max="100" step="5" value="{round(float(s['jobs_share']) * 100)}"></label>
 <label>Minimum score to enter the pool <input type="number" name="min_elite_score" min="0" max="10" step="0.5" value="{float(s['min_elite_score']):g}"></label>
 <label>Ideas per cell <input type="number" name="ideas_per_cell" min="1" max="10" value="{s['ideas_per_cell']}"></label>
 <label>Rounds without improvement before an idea rests <input type="number" name="rest_after" min="1" max="20" value="{s['rest_after']}"></label>
@@ -544,6 +576,7 @@ def action_grid(form: dict) -> tuple[str, str]:
         return "", "Every list needs at least one entry."
     try:
         exploit = min(90, max(0, float(form.get("exploit_share", "40")))) / 100
+        jobs_share = min(100, max(0, float(form.get("jobs_share", "35")))) / 100
         min_score = min(10.0, max(0.0, float(form.get("min_elite_score", "5"))))
         per_cell = min(10, max(1, int(form.get("ideas_per_cell", "3"))))
         rest_after = min(20, max(1, int(form.get("rest_after", "2"))))
@@ -551,7 +584,7 @@ def action_grid(form: dict) -> tuple[str, str]:
         return "", "Those numbers did not look right."
     conn = evolver.db()
     try:
-        evolver.save_settings(conn, {"grid": gridlib.normalize(lists), "exploit_share": exploit, "min_elite_score": min_score,
+        evolver.save_settings(conn, {"grid": gridlib.normalize(lists), "exploit_share": exploit, "jobs_share": jobs_share, "min_elite_score": min_score,
                                      "ideas_per_cell": per_cell, "rest_after": rest_after})
     finally:
         conn.close()
@@ -638,6 +671,28 @@ def action_claude_disconnect() -> tuple[str, str]:
     finally:
         conn.close()
     return "The Claude login was removed from this server. (It stays valid at claude.ai until it expires.)", ""
+
+
+def action_search_key(key: str) -> tuple[str, str]:
+    import evolver
+    import webtools
+    key = key.strip()
+    if not re.fullmatch(r"[\x21-\x7e]{8,300}", key):
+        return "", "That does not look like an API key."
+    try:
+        webtools.search("small business owners forum", 1, key=key, retries=1, timeout=15)
+    except Exception as exc:  # noqa: BLE001
+        return "", f"Keenable did not accept that key, so it was not saved: {exc}"
+    evolver.save_secret(evolver.DATA / evolver.SEARCH_KEY, key)
+    evolver.search_problem(recheck=True)
+    return "The key works and is saved. Workers use it from their next search.", ""
+
+
+def action_search_key_remove() -> tuple[str, str]:
+    import evolver
+    (evolver.DATA / evolver.SEARCH_KEY).unlink(missing_ok=True)
+    evolver.search_problem(recheck=True)
+    return "The key was removed. Workers search without one.", ""
 
 
 def action_pause(paused: bool) -> tuple[str, str]:
@@ -777,6 +832,8 @@ class Handler(BaseHTTPRequestHandler):
             "/claude/check": action_claude_check,
             "/claude/disconnect": action_claude_disconnect,
             "/claude/cancel": self._cancel_login,
+            "/search/key": lambda: action_search_key(form.get("key", "")),
+            "/search/key/remove": action_search_key_remove,
             "/pause": lambda: action_pause(True),
             "/resume": lambda: action_pause(False),
             "/run-now": action_run_now,

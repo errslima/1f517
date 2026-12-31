@@ -14,6 +14,10 @@ For each finding, choose the industry, customer type and region that fit it best
 
 If a finding is essentially the same opportunity as an idea in the pool, or as another finding in this batch (same customer, same pain, and one service would serve both), give that id in `duplicate_of`. Its evidence then joins that idea's dossier. A cell can hold several ideas, so do not mark a finding as a duplicate just because it is in the same niche: a different pain or a clearly different customer is a different idea.
 
+## Rewritten ideas
+
+A finding marked `rewritten` is a new version of a stalled idea, built on quotes gathered for the old one. Score only how well those quotes support the new customer, pain and service; quotes marked `as: against` count against it.
+
 ## What is missing
 
 In `missing`, name the one piece of evidence that would raise the score most, concretely enough to search for, e.g. "paid job posts or price quotes for this task" or "what users say about Jobber's quoting feature".

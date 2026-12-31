@@ -53,14 +53,18 @@ def load_token(data: Path) -> str | None:
     return os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") or None
 
 
-def save_token(data: Path, token: str) -> None:
-    path = token_path(data)
+def save_secret(path: Path, secret: str) -> None:
+    """Write a file that only the service can read."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
-        f.write(token + "\n")
+        f.write(secret + "\n")
     os.replace(tmp, path)
+
+
+def save_token(data: Path, token: str) -> None:
+    save_secret(token_path(data), token)
 
 
 def delete_token(data: Path) -> None:

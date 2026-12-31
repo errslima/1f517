@@ -4,13 +4,15 @@
 Each generation:
   1. Planning: most briefs explore the least-searched cells of a niche grid (industry × customer type
      × region, see grid.py); an Opus call writes the rest, building on the idea pool (develop / mutate).
-  2. Haiku workers (`claude -p --model haiku`) each take a brief, search the web through SearXNG
-     (webtools.py) and return findings with verbatim evidence quotes, which are checked against the pages.
+  2. Haiku workers (`claude -p --model haiku`) each take a brief, search and read the web (webtools.py)
+     and return findings with verbatim evidence quotes, which are checked against the pages.
   3. Opus judges the findings in batches, scores them and places each in the grid. The pool keeps up to
      three different ideas per industry × customer cell (MAP-Elites), so many niches survive side by side.
   4. Dossiers: every idea in the pool collects the verified evidence its follow-ups found, for and against.
      Opus files the new evidence and scores the whole dossier again. An idea whose score has not improved
      after two rounds of follow-up rests, which frees its workers for other ideas and new cells.
+  5. Reshaping: when an idea comes to rest, Opus rewrites it around the gap its evidence does show, retires
+     it, or keeps it as it is. A rewritten idea is judged like a new one.
 
 State lives in SQLite, so the loop resumes where it stopped, e.g. after a usage-limit pause.
 
@@ -43,6 +45,7 @@ from pathlib import Path
 import claude_auth
 import grid as gridlib
 import webtools
+from claude_auth import save_secret
 from jsonfix import extract_json
 
 if __name__ == "__main__":
@@ -75,6 +78,7 @@ SETTINGS_DEFAULTS = {
     "exploit_share": 0.4,      # share of each generation's workers that build on ideas (the rest explore)
     "min_elite_score": 5.0,    # a finding needs at least this score to enter the idea pool
     "ideas_per_cell": 3,       # how many different ideas an industry × customer cell can hold
+    "jobs_share": 0.35,        # share of the exploring workers that start from paid jobs on job boards
     "rest_after": 2,           # follow-up rounds without a better score before an idea rests
 }
 
@@ -82,6 +86,12 @@ BRIEFS_PER_IDEA = 3        # per generation
 PLAN_BEST, PLAN_FRESH = 35, 25  # ideas shown to the planner: the best, and the least followed up
 DOSSIER_QUOTES = 40        # most new quotes weighed per idea in one review
 REVIEW_IDEAS, REVIEW_QUOTES = 8, 120  # size of one dossier review call
+RESHAPE_BATCH = 5          # ideas per reshaping call
+RESHAPE_TOLERANCE = 0.5    # a rewritten idea replaces the old one if it scores at most this much lower
+SEARCH_BUDGET = int(os.environ.get("EVOLVER_SEARCH_BUDGET", "5"))  # searches per worker
+SEARCH_CHECK_SECONDS = 300 # how long a check of the search service stays valid
+SEARCH_RECHECK_SECONDS = 600  # the same, once it has stopped answering
+BACKUP_REST = 3            # with Claude's own search a generation uses about 3 times more of the plan: rest longer too
 IMPROVEMENT = 0.2          # a smaller rise is noise, not progress
 
 # What the loop is doing right now, for the dashboard.
@@ -91,6 +101,7 @@ WAKE = threading.Event()  # set by the admin page to cut a wait short (settings 
 WORKER_SYSTEM = (ROOT / "prompts" / "worker.md").read_text()
 RUBRIC = (ROOT / "prompts" / "rubric.md").read_text().strip()
 JUDGE_SYSTEM = (ROOT / "prompts" / "judge.md").read_text().replace("{{rubric}}", RUBRIC)
+RESHAPE_SYSTEM = (ROOT / "prompts" / "reshape.md").read_text()
 DOSSIER_SYSTEM = (ROOT / "prompts" / "dossier.md").read_text().replace("{{rubric}}", RUBRIC)
 PLAN_SYSTEM = (ROOT / "prompts" / "plan.md").read_text()
 
@@ -145,15 +156,17 @@ def db() -> sqlite3.Connection:
 
 
 _MIGRATIONS = {
-    "briefs": ["industry TEXT", "customer TEXT", "region TEXT", "source TEXT"],
+    "briefs": ["industry TEXT", "customer TEXT", "region TEXT", "source TEXT", "attempts INTEGER NOT NULL DEFAULT 0"],
     # dossier: JSON {missing, payment, competitors}; peak: best score so far; stalled: rounds without a new
     # peak; reviewed_gen: last generation whose round was counted; history: JSON [[generation, score], ...]
     "findings": ["industry TEXT", "customer_type TEXT", "region TEXT", "merged_into INTEGER", "dossier TEXT",
-                 "peak REAL", "stalled INTEGER NOT NULL DEFAULT 0", "reviewed_gen INTEGER", "history TEXT"],
+                 "peak REAL", "stalled INTEGER NOT NULL DEFAULT 0", "reviewed_gen INTEGER", "history TEXT", "reshape TEXT"],
     "generations": ["top_score REAL", "top10 REAL"],
 }
 # Finding status: new, requeue (to be judged again), elite (an idea in the pool), merged (its evidence went to the
-# idea it repeats), superseded (pushed out of a full cell), dropped.
+# idea it repeats), superseded (pushed out of a full cell), reshaped (replaced by a rewritten version), retired, dropped.
+# reshape: what became of an idea when it came to rest: "kept", "retired" or the id of the rewritten version.
+# Brief status: pending, done, failed, void (ran while search was down in December 2026; its cell counts as unexplored).
 # Evidence verdict: new, need, payment, gap, against (in the dossier); no (not relevant), skipped (never weighed).
 IN_DOSSIER = ("need", "payment", "gap", "against")
 
@@ -244,12 +257,13 @@ def parse_reset(text: str, now: dt.datetime | None = None) -> dt.datetime:
 
 
 def run_claude(conn, role: str, model: str, system: str, prompt: str, *, web_tools: bool = False,
-               hn: bool = True, max_turns: int | None = None) -> str:
-    """Run one `claude -p` call and return the final text. Raises UsageLimit or ClaudeError."""
+               own_search: bool = False, hn: bool = True, brief: int | None = None, max_turns: int | None = None) -> str:
+    """Run one `claude -p` call and return the final text. Raises UsageLimit or ClaudeError.
+    With `own_search`, the model searches with Claude Code's built-in WebSearch instead of the search service."""
     cmd = [
         CLAUDE, "-p", "--model", model, "--output-format", "json",
         "--system-prompt", system,
-        "--tools", "",                 # no built-in tools (no Bash, no file access, no built-in web search)
+        "--tools", "WebSearch" if web_tools and own_search else "",  # no other built-in tools (no Bash, no files)
         "--setting-sources", "",       # ignore any settings files on the machine
         "--no-session-persistence",
     ]
@@ -257,11 +271,14 @@ def run_claude(conn, role: str, model: str, system: str, prompt: str, *, web_too
         mcp = {"mcpServers": {"web": {
             "command": sys.executable,
             "args": [str(ROOT / "webtools.py")],
-            "env": {"SEARXNG_URL": webtools.SEARXNG_URL, "EVOLVER_TOOL_LOG": str(DATA / "tools.log"),
-                    "EVOLVER_SITES_FILE": str(DATA / "sites.json"), "EVOLVER_HN": "1" if hn else "0"},
+            "env": {"EVOLVER_TOOL_LOG": str(DATA / "tools.log"), "EVOLVER_SITES_FILE": str(DATA / "sites.json"),
+                    "EVOLVER_SEARCH_KEY_FILE": str(DATA / SEARCH_KEY), "EVOLVER_SEARCH_BUDGET": str(SEARCH_BUDGET),
+                    "EVOLVER_SEEN_FILE": str(seen_file(brief)), "EVOLVER_SEARCH": "0" if own_search else "1",
+                    "EVOLVER_HN": "1" if hn else "0", "EVOLVER_BRIEF": str(brief or "")},
         }}}
         cmd += ["--mcp-config", json.dumps(mcp), "--strict-mcp-config",
-                "--allowedTools", "mcp__web__search,mcp__web__fetch" + (",mcp__web__hn_search" if hn else "")]
+                "--allowedTools", ("WebSearch" if own_search else "mcp__web__search") + ",mcp__web__fetch"
+                + (",mcp__web__hn_search" if hn else "")]
     if max_turns:
         cmd += ["--max-turns", str(max_turns)]
 
@@ -306,6 +323,10 @@ def run_claude(conn, role: str, model: str, system: str, prompt: str, *, web_too
         record_call(conn, role, model, False, seconds, turns, cost, err)
         raise ClaudeError(str(err)[:500])
     record_call(conn, role, model, True, seconds, turns, cost)
+    if web_tools and own_search:
+        n = sum(u.get("webSearchRequests") or 0 for u in (data.get("modelUsage") or {}).values())
+        with open(DATA / "tools.log", "a", encoding="utf-8") as f:
+            f.write(json.dumps({"t": round(time.time(), 1), "brief": brief or 0, "tool": "WebSearch", "via": "claude", "n": n}) + "\n")
     return result
 
 
@@ -316,24 +337,39 @@ def _squash(text: str) -> str:
     return "".join(ch for ch in text if ch.isalnum())
 
 
-def verify_evidence(evidence: list[dict], page_cache: dict, limit: int = 6) -> list[dict]:
-    """Mark each {url, quote} as verified if the quote (ignoring case, spacing, punctuation) is on the page."""
+def _on_page(quote: str, page: str) -> bool:
+    """Is the quote on the page (both squashed)? A short quote proves nothing, unless it names a price ("£249 one-off").
+    The numbers in it must then match in full: "50 a month" is not "250 a month"."""
+    if len(quote) >= 20:
+        return quote in page
+    if len(quote) < 8 or not any(ch.isdigit() for ch in quote):
+        return False
+    before, after = r"(?<!\d)" if quote[0].isdigit() else "", r"(?!\d)" if quote[-1].isdigit() else ""
+    return re.search(before + re.escape(quote) + after, page) is not None
+
+
+def verify_evidence(evidence: list[dict], page_cache: dict, limit: int = 6, seen: dict | None = None) -> list[dict]:
+    """Mark each {url, quote} as verified if the quote (ignoring case, spacing, punctuation) is on the page.
+
+    Some sites, such as Reddit, cannot be opened from here. For those the text that came with the worker's search
+    results decides (`seen`). It joins separate passages of the page, so the quote must lie within one paragraph."""
     checked = []
     for item in evidence[:limit]:
         url, quote = str(item.get("url", "")).strip(), str(item.get("quote", "")).strip()
-        status = "unverified"
-        if url and len(_squash(quote)) >= 20:
+        status, squashed = "unverified", _squash(quote)
+        if url and squashed:
             if url not in page_cache:
                 try:
-                    page_cache[url] = _squash(" ".join(webtools.fetch_text(url)))
-                except Exception as e:  # noqa: BLE001
+                    title, text = webtools.fetch_text(url)
+                    page_cache[url] = _squash(f"{title} {text}") if len(text) >= webtools.TINY_PAGE else None
+                except Exception:  # noqa: BLE001
                     page_cache[url] = None
-                    log(f"  verify: could not fetch {url}: {e}")
-            page = page_cache[url]
-            if page is None:
-                status = "unreachable"
-            elif _squash(quote) in page:
-                status = "verified"
+            page, shown = page_cache[url], (seen or {}).get(webtools.page_key(url))
+            if page is not None:
+                found = _on_page(squashed, page)
+            else:
+                found = any(_on_page(squashed, _squash(paragraph)) for paragraph in shown or ())
+            status = "verified" if found else "unreachable" if page is None and not shown else "unverified"
         checked.append({"url": url, "quote": quote, "status": status})
     return checked
 
@@ -402,7 +438,8 @@ def worker_prompt(conn, brief: sqlite3.Row, sites: "SiteHints") -> str:
     if hosts:
         parts.append("Sites that gave good evidence for related topics before: " + ", ".join(hosts) + ". Try a `site:` search "
                      "on the ones that fit this brief, but look beyond them too.")
-    parts.append(f"Use at most {WORKER_TOOL_BUDGET} tool calls in total, then give your JSON answer.")
+    parts.append(f"Use at most {WORKER_TOOL_BUDGET} tool calls in total, at most {SEARCH_BUDGET} of them web searches, "
+                 "then give your JSON answer.")
     return "\n\n".join(parts)
 
 
@@ -414,13 +451,8 @@ class SiteHints:
         for r in conn.execute("SELECT industry, region, score, verification FROM findings WHERE score IS NOT NULL"
                               " AND industry IS NOT NULL AND quotes_verified > 0"):
             hosts = {webtools.host_of(e["url"]) for e in json.loads(r["verification"]) if e["status"] == "verified"}
-            self.uses += [(h, r["industry"], self.language(r["region"]), r["score"])
-                          for h in hosts if h and h != "news.ycombinator.com" and not webtools.is_unreadable(h)]
-
-    @staticmethod
-    def language(region: str | None) -> str:
-        m = re.search(r"search in (\w+)", region or "", re.I)
-        return m.group(1).lower() if m else "english"
+            self.uses += [(h, r["industry"], gridlib.language(r["region"]), r["score"])
+                          for h in hosts if h and h != "news.ycombinator.com"]
 
     def suggest(self, industry: str | None, region: str | None, n: int = 6) -> list[str]:
         """Sites used at least twice in this language, best average score first; the same industry goes first."""
@@ -430,7 +462,7 @@ class SiteHints:
                 scores.setdefault(host, []).append(score)
             means = {h: sum(v) / len(v) for h, v in scores.items() if len(v) >= 2}
             return sorted((h for h, m in means.items() if m >= 3.5), key=lambda h: -means[h])
-        mine = [u for u in self.uses if u[2] == self.language(region)]
+        mine = [u for u in self.uses if u[2] == gridlib.language(region)]
         same = ranked(u for u in mine if u[1] == industry)[:n - 2]
         return same + [h for h in ranked(mine) if h not in same][:n - len(same) if not industry else 2]
 
@@ -450,26 +482,107 @@ def read_reply(conn, text: str) -> dict:
             raise ClaudeError(f"worker reply was not JSON: {e}: {text[:300]}") from None
 
 
-def run_worker(prompt: str, hn: bool = True, parents: list[int] | None = None) -> tuple[dict, list, list]:
+# --- web search: the search service, or Claude's own search when the service refuses ---------------
+
+SEARCH_KEY = "search-key"  # file in the data directory with the optional API key
+
+# How each kind of search works, for the workers' instructions.
+SEARCH_HELP = {
+    "service": "- `search`: web search. Describe what you are looking for in plain words, in the language of the pages you "
+               "want. Exact phrases in quotes, `site:example.com`, `OR` and `-word` also work. Each result comes with text "
+               "copied from the page, which you can quote. Results marked \"cannot be opened\" (Reddit, Trustpilot and "
+               "others) can only be quoted from that text; search again with other words to see more of such a page.",
+    "claude": "- `WebSearch`: web search. It returns only titles and links, so open a page with `fetch` before you quote it. "
+              "To search certain sites, pass `allowed_domains`. Leave out Reddit, Stack Exchange, Trustpilot, G2, Capterra, "
+              "Upwork and Facebook: `fetch` cannot open them.",
+}
+
+SERVICE = {"at": 0.0, "problem": ""}  # when the search service was last asked, and why it cannot be used
+_service_lock = threading.Lock()
+
+
+def seen_file(brief: int | None) -> Path:
+    return DATA / f"seen-{brief or 0}.jsonl"
+
+
+def search_problem(recheck: bool = False) -> str:
+    """Why the search service cannot be used right now; empty if it works. Asked once every few minutes."""
+    with _service_lock:
+        valid = SEARCH_RECHECK_SECONDS if SERVICE["problem"] else SEARCH_CHECK_SECONDS
+        if recheck or not SERVICE["at"] or time.monotonic() - SERVICE["at"] > valid:
+            try:
+                results = webtools.search("small business owners forum", 1, retries=1, timeout=15)
+                problem = "" if results else "it returned no results"
+            except Exception as e:  # noqa: BLE001
+                problem = str(e)[:300]
+            if problem != SERVICE["problem"]:
+                log(f"the search service does not answer ({problem}); workers use Claude's own search" if problem
+                    else "the search service answers again")
+            SERVICE.update(at=time.monotonic(), problem=problem)
+        return SERVICE["problem"]
+
+
+def count_searches(seconds: float) -> Counter:
+    """Searches in the last so many seconds: `keenable` (the search service) and `claude` (Claude's own search)."""
+    counts: Counter = Counter()
+    try:
+        with open(DATA / "tools.log", encoding="utf-8") as f:
+            for line in f:
+                if '"via": "' not in line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue  # a line cut short by a crash
+                if entry["t"] > time.time() - seconds:
+                    counts[entry["via"]] += entry["n"] if entry["via"] == "claude" else 1
+    except OSError:
+        pass
+    return counts
+
+
+def searches_refused(brief: int, offset: int) -> bool:
+    """Did the search service turn this worker away? Reads the tool log from `offset`."""
+    try:
+        with open(DATA / "tools.log", encoding="utf-8") as f:
+            f.seek(offset)
+            return any(f'"brief": {brief},' in line and '"refused"' in line for line in f)
+    except OSError:
+        return False
+
+
+def run_worker(prompt: str, hn: bool = True, parents: list[int] | None = None, brief: int = 0) -> tuple[dict, list, list]:
     """Runs in a thread: one worker call plus quote verification. Uses its own DB connection for call logging.
     Returns the reply, the findings with their checked quotes, and the verified evidence for existing ideas."""
+    log_file, seen_path = DATA / "tools.log", seen_file(brief)
     conn = db()
     try:
-        text = run_claude(conn, "worker", WORKER_MODEL, WORKER_SYSTEM, prompt, web_tools=True, hn=hn,
-                          max_turns=WORKER_TOOL_BUDGET + 8)
-        reply = read_reply(conn, text)
+        for attempt in (1, 2):
+            own_search = bool(search_problem())
+            offset = log_file.stat().st_size if log_file.exists() else 0
+            seen_path.unlink(missing_ok=True)
+            text = run_claude(conn, "worker", WORKER_MODEL,
+                              WORKER_SYSTEM.replace("{{search}}", SEARCH_HELP["claude" if own_search else "service"]),
+                              prompt, web_tools=True, own_search=own_search, hn=hn, brief=brief,
+                              max_turns=WORKER_TOOL_BUDGET + 8)
+            reply = read_reply(conn, text)
+            seen = webtools.seen_text(seen_path)
+            if not searches_refused(brief, offset):
+                break
+            search_problem(recheck=True)  # the service gave out halfway: once more, with whichever search works now
     finally:
         conn.close()
+        seen_path.unlink(missing_ok=True)
     page_cache: dict = {}
     findings = []
     for f in (reply.get("findings") or [])[:3]:
         if not isinstance(f, dict) or not f.get("title"):
             continue
         evidence = [e for e in (f.get("evidence") or []) if isinstance(e, dict)]
-        findings.append((f, verify_evidence(evidence, page_cache)))
+        findings.append((f, verify_evidence(evidence, page_cache, seen=seen)))
     offered = [e for e in (reply.get("idea_evidence") or []) if isinstance(e, dict)][:12] if parents else []
     for_ideas = []
-    for item, checked in zip(offered, verify_evidence(offered, page_cache, limit=12)):
+    for item, checked in zip(offered, verify_evidence(offered, page_cache, limit=12, seen=seen)):
         if checked["status"] == "verified":
             idea = item.get("idea") if item.get("idea") in parents else parents[0]
             for_ideas.append((idea, checked["url"], checked["quote"], str(item.get("shows") or "")[:20]))
@@ -501,7 +614,7 @@ def run_briefs(conn, generation: int) -> None:
     with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
         futures = {pool.submit(run_worker, worker_prompt(conn, b, sites),
                                gridlib.hn_fits(b["industry"], b["customer"], b["region"]),
-                               json.loads(b["parents"] or "[]")): b for b in pending}
+                               json.loads(b["parents"] or "[]"), b["id"]): b for b in pending}
         for fut in concurrent.futures.as_completed(futures):
             brief = futures[fut]
             done += 1
@@ -629,10 +742,14 @@ def plan_generation(conn, generation: int) -> None:
                             first["industry"], first["customer_type"], first["region"], None))
     explored = Counter()
     for r in conn.execute("SELECT industry, customer, region, COUNT(*) n FROM briefs WHERE industry IS NOT NULL"
-                          " GROUP BY industry, customer, region"):
+                          " AND status NOT IN ('void', 'failed') GROUP BY industry, customer, region"):
         explored[(r["industry"], r["customer"], r["region"])] = r["n"]
-    explore = [("explore", "[]", gridlib.explore_brief(i, c, r, src, settings["focus"]), i, c, r, src)
-               for i, c, r, src in gridlib.pick_cells(grid, explored, n - len(exploit))]
+    cells = gridlib.pick_cells(grid, explored, n - len(exploit))
+    jobs = [cell for cell in cells if gridlib.jobs_fit(cell[1])][:round(len(cells) * float(settings["jobs_share"]))]
+    explore = [("jobs", "[]", gridlib.jobs_brief(i, c, r, settings["focus"]), i, c, r, "job boards")
+               if (i, c, r, src) in jobs else
+               ("explore", "[]", gridlib.explore_brief(i, c, r, src, settings["focus"]), i, c, r, src)
+               for i, c, r, src in cells]
     if not assessment:
         assessment = (f"Exploring {len(explore)} untouched grid cells; the idea pool is empty so far." if not pool
                       else f"{len(exploit)} briefs build on {len(active)} active ideas; {len(explore)} explore new cells.")
@@ -640,7 +757,7 @@ def plan_generation(conn, generation: int) -> None:
         conn.executemany("INSERT INTO briefs (generation, kind, parents, brief, industry, customer, region, source)"
                          " VALUES (?,?,?,?,?,?,?,?)", [(generation, *b) for b in exploit + explore])
         conn.execute("UPDATE generations SET assessment=? WHERE id=?", (assessment, generation))
-    log(f"gen {generation}: planned {len(exploit)} develop/mutate + {len(explore)} explore briefs; "
+    log(f"gen {generation}: planned {len(exploit)} develop/mutate + {len(explore)} explore briefs ({len(jobs)} from job boards); "
         f"{len(active)} ideas active, {len(resting)} resting")
     log(f"  assessment: {assessment}")
 
@@ -653,9 +770,10 @@ def merge_into(conn, row_id: int, idea: int, score: float, reason: str) -> str:
     return "merged"
 
 
-def apply_judgment(conn, row, result: dict, grid: dict, min_score: float, per_cell: int, generation: int) -> str:
+def apply_judgment(conn, row, result: dict, grid: dict, min_score: float, per_cell: int, rest_after: int,
+                   generation: int) -> str:
     """Store a score and grid placement. A finding that repeats an idea joins its dossier; a new idea needs the
-    minimum score and a place in its industry × customer cell."""
+    minimum score and a place in its industry × customer cell. Resting ideas do not take up a place."""
     industry = gridlib.match_label(result.get("industry"), grid["industries"])
     customer = gridlib.match_label(result.get("customer"), grid["customers"])
     region = gridlib.match_label(result.get("region"), grid["regions"])
@@ -674,7 +792,7 @@ def apply_judgment(conn, row, result: dict, grid: dict, min_score: float, per_ce
         conn.execute("UPDATE findings SET status='dropped' WHERE id=?", (row["id"],))
         return "dropped"
     rivals = conn.execute("SELECT id, score FROM findings WHERE status='elite' AND id != ? AND industry=? AND customer_type=?"
-                          " ORDER BY score, id DESC", (row["id"], industry, customer)).fetchall()
+                          " AND stalled < ? ORDER BY score, id DESC", (row["id"], industry, customer, rest_after)).fetchall()
     if len(rivals) >= per_cell:
         if score <= rivals[0]["score"]:
             conn.execute("UPDATE findings SET status='dropped', reason=? WHERE id=?",
@@ -684,6 +802,19 @@ def apply_judgment(conn, row, result: dict, grid: dict, min_score: float, per_ce
                      (f" (pushed out of its cell by #{row['id']})", rivals[0]["id"]))
     conn.execute("UPDATE findings SET status='elite' WHERE id=?", (row["id"],))
     return "elite"
+
+
+def is_reshaped(row) -> bool:
+    return row["brief_id"] is None and (row["parents"] or "[]") != "[]"
+
+
+def settle_reshaped(conn, new_id: int, outcome: str) -> None:
+    """After a rewritten idea is judged or reviewed: it replaces the old version, unless it is clearly weaker."""
+    new = conn.execute("SELECT * FROM findings WHERE id=?", (new_id,)).fetchone()
+    for old in json.loads(new["parents"] or "[]"):
+        if outcome == "elite":
+            conn.execute("UPDATE findings SET status='reshaped' WHERE id=? AND status='elite' AND score <= ?",
+                         (old, new["score"] + RESHAPE_TOLERANCE))
 
 
 def clean_score(value) -> float:
@@ -708,7 +839,10 @@ def judge_generation(conn, generation: int) -> None:
             break
         left = conn.execute(f"SELECT COUNT(*) FROM findings WHERE {where}", (generation,)).fetchone()[0]
         set_state("judging", f"generation {generation}: {left} findings left")
-        pool = conn.execute("SELECT * FROM findings WHERE status='elite' ORDER BY score DESC").fetchall()
+        # A rewritten idea must not be taken for a repeat of the version it replaces.
+        originals = {p for r in batch if is_reshaped(r) for p in json.loads(r["parents"] or "[]")}
+        pool = [r for r in conn.execute("SELECT * FROM findings WHERE status='elite' ORDER BY score DESC").fetchall()
+                if r["id"] not in originals]
         prompt = "\n\n".join([
             f"## Focus\n{settings['focus']}",
             "## Grid labels\n" + "\n".join(f"{key}: " + " | ".join(grid[key]) for key in ("industries", "customers", "regions")),
@@ -716,7 +850,8 @@ def judge_generation(conn, generation: int) -> None:
                 [{"id": r["id"], "score": r["score"], "title": json.loads(r["data"]).get("title"),
                   "cell": f"{r['industry']} × {r['customer_type']}"} for r in pool], ensure_ascii=False) if pool else "(empty)"),
             f"## Findings to judge ({len(batch)})\n" + json.dumps(
-                [{k: v for k, v in compact_finding(r, with_quotes=True).items() if k != "score"} for r in batch],
+                [{**{k: v for k, v in compact_finding(r, with_quotes=True).items() if k != "score"},
+                  **({"rewritten": True} if is_reshaped(r) else {})} for r in batch],
                 ensure_ascii=False, indent=1),
         ])
         reply = call_json(conn, "judge", JUDGE_SYSTEM, prompt, "results")
@@ -733,9 +868,13 @@ def judge_generation(conn, generation: int) -> None:
                         continue
                     result = {"score": 0, "reason": "not scored"}
                 same = result.get("duplicate_of")
+                if same in originals:
+                    result = {**result, "duplicate_of": None}
                 if row["id"] in repeated:
                     result = {**result, "duplicate_of": repeated[row["id"]]}
-                outcome = apply_judgment(conn, row, result, grid, min_score, per_cell, generation)
+                outcome = apply_judgment(conn, row, result, grid, min_score, per_cell, int(settings["rest_after"]), generation)
+                if row["brief_id"] is None and row["status"] == "new":
+                    settle_reshaped(conn, row["id"], outcome)
                 if outcome == "elite" and same in rows:
                     repeated[same] = row["id"]
                 outcomes[outcome] += 1
@@ -875,7 +1014,82 @@ def apply_review(conn, row, result: dict, new_ids: list[int], generation: int, w
                   stalled, json.dumps(history), worked, generation, "elite" if score >= min_score else "dropped", row["id"]))
     if score < min_score:
         return "dropped"
+    if is_reshaped(row):
+        settle_reshaped(conn, row["id"], "elite")  # follow-up may have made it stronger than the version it came from
     return "up" if score > before else "down" if score < before else "same"
+
+
+def reshape_ideas(conn, generation: int) -> int:
+    """Ideas that just came to rest: Opus rewrites each around the gap its evidence shows, retires it, or keeps it.
+    Returns the number of rewritten ideas, which still need judging."""
+    settings = get_settings(conn)
+    where = "status='elite' AND stalled >= ? AND reshape IS NULL"
+    args = (int(settings["rest_after"]),)
+    outcomes: Counter = Counter()
+    tried: Counter = Counter()
+    while True:
+        batch = [r for r in conn.execute(f"SELECT * FROM findings WHERE {where} ORDER BY score DESC", args) if tried[r["id"]] < 2][:RESHAPE_BATCH]
+        if not batch:
+            break
+        set_state("reshaping ideas", f"generation {generation}: {len(batch)} ideas that stopped improving")
+        entries = [{k: v for k, v in review_entry(conn, r, []).items() if k != "new_evidence"} | {"reason": r["reason"]} for r in batch]
+        prompt = f"## Focus\n{settings['focus']}\n\n## Ideas ({len(batch)})\n" + json.dumps(entries, ensure_ascii=False, indent=1)
+        reply = call_json(conn, "reshape", RESHAPE_SYSTEM, prompt, "results")
+        results = {r.get("id"): r for r in reply["results"] if isinstance(r, dict)}
+        with conn:
+            for row in batch:
+                tried[row["id"]] += 1
+                if row["id"] in results:
+                    outcomes[apply_reshape(conn, row, results[row["id"]], generation)] += 1
+    if outcomes:
+        log(f"gen {generation}: {outcomes['rewritten']} stalled ideas rewritten, {outcomes['retired']} retired, {outcomes['kept']} kept")
+    return outcomes["rewritten"]
+
+
+def apply_reshape(conn, row, result: dict, generation: int) -> str:
+    action, why = result.get("action"), str(result.get("reason") or "")[:500]
+    if action == "retire":
+        conn.execute("UPDATE findings SET status='retired', reshape='retired', reason=? WHERE id=?", (why, row["id"]))
+        return "retired"
+    evidence = {r["id"]: r for r in dossier_rows(conn, row["id"])}
+    carried, seen = [], set()
+    for verdict in IN_DOSSIER:
+        for i in result.get(verdict) if isinstance(result.get(verdict), list) else []:
+            if isinstance(i, int) and i in evidence and i not in seen:
+                carried.append((verdict, evidence[i]))
+                seen.add(i)
+    fields = {k: str(result.get(k) or "").strip() for k in ("title", "customer", "pain", "current_workaround",
+                                                            "willingness_to_pay", "service_idea")}
+    pages = {e["url"] for verdict, e in carried if verdict != "against"}
+    if action != "rewrite" or not fields["title"] or not fields["service_idea"] or len(pages) < 2:
+        conn.execute("UPDATE findings SET reshape='kept' WHERE id=?", (row["id"],))
+        return "kept"
+    quotes = [{"url": e["url"], "quote": e["quote"], "status": "verified", "as": verdict} for verdict, e in carried]
+    new_id = conn.execute(
+        "INSERT INTO findings (generation, parents, data, quotes_total, quotes_verified, verification, created_at)"
+        " VALUES (?,?,?,?,?,?,?)", (generation, json.dumps([row["id"]]), json.dumps(fields, ensure_ascii=False),
+                                    len(quotes), len(quotes), json.dumps(quotes, ensure_ascii=False), now_iso())).lastrowid
+    conn.executemany("INSERT OR IGNORE INTO evidence (idea, source_finding, brief_id, generation, url, quote, shows, verdict)"
+                     " VALUES (?,?,?,?,?,?,?,?)", [(new_id, e["source_finding"], e["brief_id"], e["generation"], e["url"],
+                                                    e["quote"], e["shows"], verdict) for verdict, e in carried])
+    conn.execute("UPDATE findings SET reshape=? WHERE id=?", (str(new_id), row["id"]))
+    return "rewritten"
+
+
+def second_chances(conn) -> None:
+    """Once: ideas dropped from cells that resting ideas filled are judged again, and explore briefs that found
+    nothing during the search outage of 22 December 2026 no longer count as explored."""
+    if get_meta(conn, "second_chances"):
+        return
+    with conn:
+        ideas = conn.execute("UPDATE findings SET status='requeue' WHERE score >= ? AND (status='superseded' OR"
+                             " (status='dropped' AND reason LIKE '%(cell full%'))",
+                             (float(get_settings(conn)["min_elite_score"]),)).rowcount
+        briefs = conn.execute("UPDATE briefs SET status='void' WHERE kind='explore' AND status='done' AND finished_at"
+                              " BETWEEN '2026-12-22T08:40' AND '2026-12-22T09:30' AND NOT EXISTS"
+                              " (SELECT 1 FROM findings f WHERE f.brief_id=briefs.id)").rowcount
+    set_meta(conn, "second_chances", now_iso())
+    log(f"queued {ideas} ideas from full cells to be judged again; {briefs} cells count as unexplored again")
 
 
 def requeue_earlier_ideas(conn) -> None:
@@ -909,6 +1123,8 @@ def run_generation(conn) -> None:
     run_briefs(conn, gen)
     judge_generation(conn, gen)
     review_dossiers(conn, gen)
+    if reshape_ideas(conn, gen):
+        judge_generation(conn, gen)
     top = [r["score"] for r in conn.execute("SELECT score FROM findings WHERE status='elite' ORDER BY score DESC LIMIT 10")]
     with conn:
         conn.execute("UPDATE generations SET finished_at=?, top_score=?, top10=? WHERE id=?",
@@ -965,10 +1181,30 @@ def check_claude(conn) -> dict:
     return result
 
 
+def rest_seconds(conn) -> float:
+    """The rest between two generations."""
+    return float(get_settings(conn)["interval_min"]) * 60 * (BACKUP_REST if SERVICE["problem"] else 1)
+
+
+def rest_left(conn) -> float:
+    """Seconds until the next generation is due, so that a restart does not cut the rest short."""
+    last = conn.execute("SELECT finished_at FROM generations ORDER BY id DESC LIMIT 1").fetchone()
+    if not last or not last["finished_at"]:
+        return 0.0
+    due = dt.datetime.fromisoformat(last["finished_at"]) + dt.timedelta(seconds=rest_seconds(conn))
+    return max(0.0, (due - dt.datetime.now(dt.timezone.utc)).total_seconds())
+
+
 def loop(once: bool = False) -> None:
     conn = db()
     requeue_earlier_ideas(conn)
-    log(f"evolver loop starting: workers={WORKER_MODEL}, steer={STEER_MODEL}, searxng {webtools.SEARXNG_URL}")
+    second_chances(conn)
+    log(f"evolver loop starting: workers={WORKER_MODEL}, steer={STEER_MODEL}, search service "
+        + ("with a key" if (DATA / SEARCH_KEY).exists() else "without a key"))
+    left = 0.0 if once else rest_left(conn)
+    if left:
+        set_state("resting", "between generations", until=dt.datetime.now().astimezone() + dt.timedelta(seconds=left))
+        wait(left)
     while True:
         settings = get_settings(conn)
         if settings["paused"] and not once:
@@ -1006,10 +1242,11 @@ def loop(once: bool = False) -> None:
             continue
         if once:
             return
-        interval = float(get_settings(conn)["interval_min"]) * 60
-        next_at = dt.datetime.now().astimezone() + dt.timedelta(seconds=interval)
-        set_state("resting", "between generations", until=next_at)
-        wait(interval)
+        rest = rest_seconds(conn)
+        set_state("resting", "between generations" + (", longer than usual to save your plan's limits while Keenable "
+                                                      "does not answer" if SERVICE["problem"] else ""),
+                  until=dt.datetime.now().astimezone() + dt.timedelta(seconds=rest))
+        wait(rest)
 
 
 def cmd_serve() -> None:

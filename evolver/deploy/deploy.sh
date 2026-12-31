@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Copy evolver to /srv/evolver on the VPS and (re)start the service.
-# Prerequisites, once: setup-searxng.sh, install-claude.sh; then set-admin-password.sh for the admin pages.
+# Prerequisites, once: install-claude.sh; then set-admin-password.sh for the admin pages.
 set -euo pipefail
 HOST=${HOST:-ubuntu@54.37.204.161}
 KEY=${KEY:-$HOME/.ssh/qoc_vps_ed25519}

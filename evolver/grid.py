@@ -146,6 +146,41 @@ def pick_cells(grid: dict, explored: Counter, n: int, rng: random.Random | None 
     return picks
 
 
+# Job boards whose listings can be read without logging in, by the language of the region.
+JOB_BOARDS = {
+    "english": ["https://www.freelancer.com/jobs/<skill>/ (e.g. data-entry, excel, bookkeeping)",
+                "site:peopleperhour.com/freelance-jobs"],
+    "german": ["https://www.freelancer.de/jobs/<skill>/ (e.g. excel, data-entry)", "https://www.freelancermap.de"],
+    "spanish": ["https://www.freelancer.es/jobs/<skill>/ (e.g. excel, data-entry)", "site:workana.com/job"],
+    "portuguese": ["https://www.99freelas.com.br/projects?q=<keywords>", "site:workana.com/job"],
+    "french": ["https://www.codeur.com/projects", "site:codeur.com/projects", "https://www.404works.com/fr/projects"],
+}
+_PRIVATE_CUSTOMER = re.compile(r"consumer|household|immigrant|expat", re.I)
+
+
+def language(region: str | None) -> str:
+    m = re.search(r"search in (\w+)", region or "", re.I)
+    return m.group(1).lower() if m else "english"
+
+
+def jobs_fit(customer: str) -> bool:
+    """Businesses post paid jobs; private people rarely do."""
+    return not _PRIVATE_CUSTOMER.search(customer)
+
+
+def jobs_brief(industry: str, customer: str, region: str, focus: str) -> str:
+    boards = JOB_BOARDS.get(language(region), JOB_BOARDS["english"])
+    return (
+        f"Start from money: find work that {customer.lower()} in {industry.lower()} already pay others to do again and "
+        f"again, in this market: {region}. First read job boards, opening listing pages directly with `fetch` "
+        f"and searching the `site:` ones: "
+        f"{'; '.join(boards)}. Look for the same kind of task posted by at least two or three different clients, and "
+        f"quote the posts with their budgets. Prefer specific, repetitive work over one-off projects such as 'build "
+        f"a website'. Then search forums for the pain behind that work: why they pay for it, what went wrong with "
+        f"freelancers or software. What counts as a good opportunity: {focus}"
+    )
+
+
 def explore_brief(industry: str, customer: str, region: str, source: str, focus: str) -> str:
     return (
         f"Find unmet demand among {customer.lower()} in {industry.lower()}, in this market: {region}. "

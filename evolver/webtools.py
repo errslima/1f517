@@ -1,7 +1,9 @@
 """Web tools for the worker agents: a minimal MCP server (stdio, JSON-RPC) with `search` and `fetch`.
 
-`search` queries the local SearXNG instance; `fetch` downloads a public web page and returns its text.
-Both run on this machine, so they cost nothing but tokens. Standard library only.
+`search` asks the Keenable search API, which is free: within hourly and monthly limits without an account, or
+100,000 searches a month with a free key. Each result comes with text copied from the page, so workers can quote
+sites that this server cannot open, such as Reddit. `fetch` downloads a public web page and returns its text.
+Standard library only.
 
 Run by Claude Code through --mcp-config; also imported by evolver.py for quote verification.
 """
@@ -11,8 +13,10 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import random
 import re
 import socket
+import string
 import sys
 import time
 import urllib.error
@@ -20,14 +24,21 @@ import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
 
-SEARXNG_URL = os.environ.get("SEARXNG_URL", "http://127.0.0.1:8888").rstrip("/")
+SEARCH_URL = os.environ.get("EVOLVER_SEARCH_URL", "https://api.keenable.ai/v1/search").rstrip("/")
+SEARCH_KEY_FILE = os.environ.get("EVOLVER_SEARCH_KEY_FILE")  # optional; saved on the settings page
+SEARCH_BUDGET = int(os.environ.get("EVOLVER_SEARCH_BUDGET", "0"))  # searches per worker; 0 = no limit
+SEEN_FILE = os.environ.get("EVOLVER_SEEN_FILE")  # the text of this worker's search results, to check quotes against
 TOOL_LOG = os.environ.get("EVOLVER_TOOL_LOG")
 SITES_FILE = os.environ.get("EVOLVER_SITES_FILE")  # {"unreadable": [hosts]}, learned from the tool log by evolver.py
+BRIEF = os.environ.get("EVOLVER_BRIEF")  # recorded in the log, to see how each worker's searches went
+SEARCH_ENABLED = os.environ.get("EVOLVER_SEARCH", "1") != "0"  # off while workers use Claude's own search
 HN_ENABLED = os.environ.get("EVOLVER_HN", "1") != "0"
+CLIENT = "research assistant"  # the name we give outside services; it says nothing about who is asking
 USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 FETCH_MAX_BYTES = 3_000_000
 FETCH_DEFAULT_CHARS = 8000
 SEARCH_MAX_RESULTS = 10
+EXCERPT_CHARS = 1200  # page text per search result, chosen by the search service to match the query
 
 
 # --- fetch -------------------------------------------------------------------------------------
@@ -193,11 +204,20 @@ def is_unreadable(host: str) -> bool:
 
 # --- fetching a page ---------------------------------------------------------------------------
 
+def request_url(url: str) -> str:
+    """The address as a request needs it: accents and spaces percent-encoded, a host such as müller.de in its ASCII form."""
+    parts = urllib.parse.urlsplit(url.strip())
+    if parts.hostname and not parts.hostname.isascii():
+        parts = parts._replace(netloc=parts.hostname.encode("idna").decode() + (f":{parts.port}" if parts.port else ""))
+    return urllib.parse.quote(urllib.parse.urlunsplit(parts), safe=string.punctuation)
+
+
 def fetch_text(url: str, timeout: float = 20.0) -> tuple[str, str]:
     """Return (title, text) of a public web page. Raises on errors."""
     if is_unreadable(host_of(url)):
         raise BlockedURL(f"{host_of(url)} refuses automated reading, so none of its pages can be opened. "
-                         "Use another site.")
+                         "Use the text in the search results, or another site.")
+    url = request_url(url)
     check_public_url(url)
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "text/html,text/plain,*/*;q=0.5"})
     with _opener.open(req, timeout=timeout) as resp:
@@ -221,37 +241,95 @@ def fetch_text(url: str, timeout: float = 20.0) -> tuple[str, str]:
 
 # --- search ------------------------------------------------------------------------------------
 
-MAX_UNREADABLE_RESULTS = 2  # their snippets can still be useful leads
 _SITE_RE = re.compile(r"(?<![\w-])site:([\w.-]+)", re.I)
+_SINCE = {"day": "1d", "month": "1mo", "year": "1y"}
+_LINK_RE = re.compile(r"!?\[([^\]\n]*)\]\([^)\s]*\)")  # a Markdown link; its text is what the page shows
+_BUSY = ("public_rate_limit_per_second", "rate_limit_per_second", "search_rate_limited")  # over in a second or so
 
 
-def unreadable_site_filter(query: str) -> str | None:
-    """The site a query is limited to, if every `site:` in it is unreadable."""
-    sites = [host_of("http://" + m) for m in _SITE_RE.findall(query)]
-    return sites[0] if sites and all(is_unreadable(h) for h in sites) else None
+class SearchRefused(Exception):
+    """The search service does not answer for now: free allowance used up, key rejected, or an outage."""
 
 
-def search(query: str, max_results: int = SEARCH_MAX_RESULTS, time_range: str | None = None) -> list[dict]:
-    """Readable results first, then a few from sites that cannot be opened (marked `readable: False`)."""
-    params = {"q": query, "format": "json", "safesearch": "0"}
-    if time_range in ("day", "month", "year"):
-        params["time_range"] = time_range
-    url = f"{SEARXNG_URL}/search?{urllib.parse.urlencode(params)}"
-    req = urllib.request.Request(url, headers={"User-Agent": "evolver"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        data = json.load(resp)
-    readable, unreadable = [], []
-    for r in data.get("results", []):
-        ok = not is_unreadable(host_of(r.get("url") or ""))
-        (readable if ok else unreadable).append({
-            "title": " ".join((r.get("title") or "").split()),
-            "url": r.get("url"),
-            "snippet": " ".join((r.get("content") or "").split())[:400],
-            "date": r.get("publishedDate"),
-            "readable": ok,
-        })
-    extra = unreadable[:MAX_UNREADABLE_RESULTS]
-    return readable[:max_results - len(extra)] + extra
+def search_key() -> str | None:
+    """The key saved on the settings page. Read for every search, so a new key works at once."""
+    try:
+        with open(SEARCH_KEY_FILE or "", encoding="utf-8") as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def _ask_service(body: dict, key: str | None, retries: int, timeout: float) -> dict:
+    headers = {"Content-Type": "application/json", "User-Agent": CLIENT,
+               **({"X-API-Key": key} if key else {"X-Keenable-Title": CLIENT})}
+    url = SEARCH_URL + ("" if key else "/public")
+    problem = ""
+    for wait in (*(1.0, 3.0, 6.0)[:retries], None):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, json.dumps(body).encode(), headers), timeout=timeout) as resp:
+                return json.load(resp)
+        except urllib.error.HTTPError as e:
+            try:
+                info = dict(json.loads(e.read()))
+            except (TypeError, ValueError):
+                info = {}
+            problem = str(info.get("message") or f"HTTP {e.code}")[:300]
+            if e.code == 400:
+                raise ValueError(f"the search was not understood: {problem}") from None
+            if e.code < 500 and info.get("code") not in _BUSY:
+                raise SearchRefused(problem) from None
+        except (OSError, ValueError) as e:  # no connection, a timeout, or an answer that is not JSON
+            problem = str(e)[:300]
+        if wait:
+            time.sleep(wait + random.random())
+    raise SearchRefused(problem)
+
+
+def search(query: str, max_results: int = SEARCH_MAX_RESULTS, time_range: str | None = None, key: str | None = None,
+           retries: int = 3, timeout: float = 30) -> list[dict]:
+    """Search results with text from each page. `readable` is False for sites this server cannot open."""
+    body = {"query": query, "max_results": max_results, "snippet_max_length": EXCERPT_CHARS}
+    if time_range in _SINCE:
+        body["published_after"] = _SINCE[time_range]
+    return [{
+        "title": " ".join((r.get("title") or "").split()),
+        "url": r["url"],
+        "date": (r.get("published_at") or "")[:10],
+        "text": _normalize_lines(_LINK_RE.sub(r"\1", r.get("snippet") or "")),
+        "readable": not is_unreadable(host_of(r["url"])),
+    } for r in _ask_service(body, key or search_key(), retries, timeout).get("results") or [] if host_of(r.get("url") or "")]
+
+
+# Text of the search results a worker saw, so that evolver.py can check quotes from pages this server cannot open.
+
+def page_key(url: str) -> str:
+    """The same page, however its address is written: without scheme, www., fragment or trailing slash."""
+    try:
+        parts = urllib.parse.urlsplit(url.strip())
+    except ValueError:
+        return url
+    return host_of(url) + parts.path.rstrip("/") + (f"?{parts.query}" if parts.query else "")
+
+
+def _remember(results: list[dict]) -> None:
+    if SEEN_FILE:
+        with open(SEEN_FILE, "a", encoding="utf-8") as f:
+            f.writelines(json.dumps({"url": r["url"], "text": f"{r['title']}\n{r['text']}"}, ensure_ascii=False) + "\n"
+                         for r in results)
+
+
+def seen_text(path) -> dict[str, list[str]]:
+    """page_key -> the paragraphs that search results showed of that page."""
+    seen: dict[str, list[str]] = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                entry = json.loads(line)
+                seen.setdefault(page_key(entry["url"]), []).extend(entry["text"].splitlines())
+    except (OSError, ValueError):
+        pass
+    return seen
 
 
 _STOPWORDS = set("a an and any are as at be but by can do does for from get has have how i i'd in is it my not of on or "
@@ -284,7 +362,7 @@ def _hn_search(query: str, kind: str, max_results: int) -> list[dict]:
     since = int(time.time()) - 3 * 365 * 86400  # recent demand only
     params = {"query": query, "tags": tags, "hitsPerPage": str(max_results), "numericFilters": f"created_at_i>{since}"}
     url = f"https://hn.algolia.com/api/v1/search?{urllib.parse.urlencode(params)}"
-    req = urllib.request.Request(url, headers={"User-Agent": "evolver"})
+    req = urllib.request.Request(url, headers={"User-Agent": CLIENT})
     with urllib.request.urlopen(req, timeout=30) as resp:
         data = json.load(resp)
     results = []
@@ -308,14 +386,15 @@ TOOLS = [
     {
         "name": "search",
         "description": (
-            "Search the web (several engines via a meta-search). Returns titles, URLs and snippets. "
-            "Supports operators such as site:example.com or quotes for exact phrases."
+            "Search the web. Describe what you are looking for in plain words, in the language of the pages you want. "
+            "Exact phrases in quotes, site:example.com, OR, -word and parentheses also work. Every result comes with "
+            "text copied from the page: the passages that match the query."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "The search query."},
-                "time_range": {"type": "string", "enum": ["day", "month", "year"], "description": "Optional recency filter."},
+                "time_range": {"type": "string", "enum": ["day", "month", "year"], "description": "Optional: only pages dated within the last day, month or year. Leaves out pages without a date, such as many forum threads."},
             },
             "required": ["query"],
         },
@@ -355,29 +434,38 @@ def _log(entry: dict) -> None:
         return
     try:
         with open(TOOL_LOG, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"t": round(time.time(), 1), **entry}, ensure_ascii=False) + "\n")
+            f.write(json.dumps({"t": round(time.time(), 1), **({"brief": int(BRIEF)} if BRIEF else {}), **entry}, ensure_ascii=False) + "\n")
     except OSError:
         pass
 
 
+_searches = 0  # by this worker; each worker has its own server process
+
+
 def call_tool(name: str, args: dict) -> tuple[str, bool]:
     """Run a tool; return (text, is_error)."""
+    global _searches
     try:
         if name == "search":
             query = str(args.get("query", "")).strip()
             if not query:
                 return "query is required", True
-            blocked = unreadable_site_filter(query)
-            if blocked:
-                return f"{blocked} refuses automated reading. Search without that site: filter, or pick another site.", True
-            results = search(query, time_range=args.get("time_range"))
-            _log({"tool": "search", "query": query, "n": len(results)})
-            if not results:
-                return "No results.", False
-            return "\n\n".join(
-                f"[{i}] {r['title']}\n{r['url']}" + ("" if r["readable"] else " (snippet only: this site cannot be opened)") + (f"\n{r['date']}" if r.get("date") else "") + f"\n{r['snippet']}"
+            if SEARCH_BUDGET and _searches >= SEARCH_BUDGET:
+                return f"You have used all {SEARCH_BUDGET} searches. Read the best pages with `fetch`, then give your answer.", False
+            _searches += 1
+            try:
+                results = search(query, time_range=args.get("time_range"))
+            except SearchRefused as e:
+                _log({"tool": "search", "query": query, "refused": str(e)})
+                return f"The search service is not answering ({e}). Finish with what you have.", True
+            _log({"tool": "search", "via": "keenable", "query": query, "n": len(results)})
+            _remember(results)
+            left = f"\n\n(Searches left: {SEARCH_BUDGET - _searches})" if SEARCH_BUDGET else ""
+            return ("\n\n".join(
+                f"[{i}] {r['title']}\n{r['url']}" + ("" if r["readable"] else " (cannot be opened: quote only from the text below)")
+                + (f"\n{r['date']}" if r["date"] else "") + f"\n{r['text']}"
                 for i, r in enumerate(results, 1)
-            ), False
+            ) or "No results.") + left, False
         if name == "hn_search":
             query = str(args.get("query", "")).strip()
             if not query:
@@ -385,7 +473,7 @@ def call_tool(name: str, args: dict) -> tuple[str, bool]:
             used, results = hn_search(query, kind=args.get("kind") or "comment")
             _log({"tool": "hn_search", "query": query, "used": used, "n": len(results)})
             if not results:
-                return "No results. Try 2 other keywords, or use `search`.", False
+                return "No results. Try 2 other keywords, or search the web.", False
             return f"Results for: {used}\n\n" + "\n\n".join(
                 f"[{i}] {r['url']} ({r['author']}, {r['date']}) on: {r['title']}\n{r['text']}"
                 for i, r in enumerate(results, 1)
@@ -443,7 +531,7 @@ def serve() -> None:
         elif method == "ping":
             _reply(msg_id, {})
         elif method == "tools/list":
-            _reply(msg_id, {"tools": [t for t in TOOLS if HN_ENABLED or t["name"] != "hn_search"]})
+            _reply(msg_id, {"tools": [t for t in TOOLS if {"search": SEARCH_ENABLED, "hn_search": HN_ENABLED}.get(t["name"], True)]})
         elif method == "tools/call":
             params = msg.get("params") or {}
             text, is_error = call_tool(params.get("name", ""), params.get("arguments") or {})
