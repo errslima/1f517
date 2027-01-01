@@ -186,8 +186,8 @@ def facts(result, row) -> dict | None:
     speaker = result.get("speaker") if result.get("speaker") in SPEAKERS else "unknown"
     kind = result.get("kind") if result.get("kind") in KINDS else "unknown"
     price = _price(result, quote)
-    if speaker == "seller" and kind in ("would_pay", "budget", "purchase"):  # what a seller says it costs or sold proves no purchase
-        kind = "list_price" if price["amount_from"] or price["amount_to"] else "unknown"
+    if speaker == "seller" and kind in ("would_pay", "budget", "purchase"):  # only a customer can say that they pay
+        kind = "unknown"
     if kind == "list_price" and not numbers(quote):
         kind = "unknown"
     return {"suggests": result["shows"], "serious": int(result.get("serious") is True and result["shows"] == "against"),

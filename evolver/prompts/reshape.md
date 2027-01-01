@@ -6,6 +6,8 @@ You improve ideas in an evolutionary search for unmet demand: services that real
 
 For a rewrite, list the ids of the quotes that bear on the new idea under `need`, `payment`, `gap` and `against`. Include every quote that counts against the new version too. It needs support from at least two different pages. An independent judge will score the new idea on exactly these quotes.
 
+Each quote carries notes from a first sorting, such as its `kind`. A `purchase` or a `budget` shows that customers pay; a `list_price` only shows what sellers ask, and a `vacancy` that someone wants staff. `willingness_to_pay` may only say what the quotes you list under `payment` show, with amounts exactly as quoted; if there are none, write "unknown".
+
 Write everything in English, whatever language the quotes are in. If you repeat words from a quote in another language, translate them.
 
 Reply with only a JSON object, no prose before or after:

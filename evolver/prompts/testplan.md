@@ -14,7 +14,7 @@ What makes a good plan:
 - It is concrete. Name places, not kinds of places. "Shopify Community, the thread on failed VAT reports" is useful; "social media" is not.
 - It fits the person: their languages, skills, time and money, and what they don't want.
 - It stays within the law and the house rules. Unasked commercial messages are restricted in most of Europe, also to businesses, and many forums ban advertising. Prefer answering people who asked, personal contacts, places where offers are welcome, and partners who already serve these customers.
-- It is honest. Say what is not known. Never make up customers, prices or links: every URL must be one from the dossier or one you saw in your search results or opened.
+- It is honest. Say what is not known. In the dossier, `kind` says what a quote proves: a `budget` or a `purchase` comes from a customer, a `list_price` is only what others ask. Never make up customers, prices or links: every URL must be one from the dossier or one you saw in your search results or opened.
 - It is short: about 450 words in all, in plain English.
 
 Reply with only a JSON object, no prose before or after. Escape double quotes inside strings as \".

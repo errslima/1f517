@@ -22,18 +22,18 @@ For each quote:
 - `would_pay`: someone says they would pay, but there is no job and no purchase
 - `list_price`: what a seller or product charges, whoever mentions it. A price shows what is asked, not that anyone paid it
 - `complaint`: someone describes a problem or a bad option, and money for this work is not the subject
-- `unknown`: none of these
+- `unknown`: none of these. Also what a seller tells about its own customers, such as "our client invested €3,000": only a customer can say that they paid
 
 `task`: the work in question, in a few English words.
 `market`: the country the quote is about, in English, or `worldwide`. Only if the quote, its language or the address of the page tells.
 `amount_from` and `amount_to`: the amount of money in the quote, as plain numbers: 900, not "€900". The same number in both for one price, only `amount_from` for "from 40", only `amount_to` for "up to 500". Copy the figure from the quote: no sums, no conversions. If there are several prices, take the one for the work the idea is about.
 `currency`: its three-letter code, such as EUR.
-`unit`: what that amount buys: `hour`, `day`, `week`, `month`, `year`, `project` (one job from start to finish) or `item` (a piece, a word, a page).
-`date`: when this was written or happened, as YYYY, YYYY-MM or YYYY-MM-DD, if the quote or `year` tells.
+`unit`: what that amount buys: `hour`, `day`, `week`, `month`, `year`, `project` (one job from start to finish) or `item` (a piece, a word, a page). "We paid €300 last month" names no unit; "€300 a month" does.
+`date`: the date in the quote, as YYYY-MM-DD, YYYY-MM or YYYY. Only if the quote itself gives one.
 
 `who`: who is behind the quote, in a few English words: the name of a company or the username if the quote or `worker_says` gives one, otherwise a description such as "webshop owner in Ghent".
 `same_as`: the id of another quote of the same idea, from `quotes` or `known_quotes`, that comes from the same buyer or seller, or is about the same job, purchase or incident. The same job can be posted on several sites in slightly different words, and two quotes from one post belong together.
-`different`: true only if the quote makes clear that this is someone else than in all the other quotes of the idea: another company, another place, another job. Leave it out if you can't tell.
+`different`: give this for every quote without `same_as`, after comparing it with the other quotes of the idea. true if it must be someone else than in all of them: another company, another town, another kind of business, another job, or a seller where the others are customers. false if it could be one of them, such as an anonymous post next to another anonymous post.
 
 Reply with only a JSON object, no prose before or after. Write every field in English. Escape double quotes inside strings as \".
 

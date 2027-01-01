@@ -585,7 +585,7 @@ def quote_item(q, english: dict, buttons: bool, in_group: dict[int, int], doubtf
     import evidence
     known = []
     if q["kind"] is not None:
-        known = [evidence.price_text(q) and f"<strong>{e(evidence.price_text(q))}</strong>", e(q["who"]), e(q["market"]), e(q["dated"])]
+        known = [evidence.price_text(q) and f"<strong>{e(evidence.price_text(q))}</strong>", e(q["who"]), e(q["market"]), e(q["dated"]) if len(q["dated"] or "") > 4 else ""]
         if q["id"] in in_group:
             known.append(f'<a href="#q{in_group[q["id"]]}">same {"seller" if q["speaker"] == "seller" else "buyer or job"} as this quote</a>')
         elif q["party"] in doubtful:

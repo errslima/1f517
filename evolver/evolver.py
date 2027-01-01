@@ -110,7 +110,7 @@ RESHAPE_BATCH, RESHAPE_BELOW = 5, 6.0  # ideas rewritten per generation; stronge
 RESHAPE_TOLERANCE = 0.5    # a rewritten idea replaces the old one if it scores at most this much lower
 FIRST_ROUND_BRIEF = (      # for a rewritten idea, if the planner writes none
     "This idea was just rewritten around a gap in its evidence and has had no research of its own yet. Find out whether the "
-    "need holds in its new form: people with exactly this problem, what they pay for it today (job posts, price lists, 'I pay "
+    "need holds in its new form: people with exactly this problem, what they pay for it today (freelance jobs, requests for quotes, 'I pay "
     "X for'), and what they say about the options they have. Look for evidence against it too.")
 FOLLOW_UP_BRIEF = (        # for any other idea the planner leaves out
     "Find the evidence this idea is missing: {missing}. Look for people with exactly this problem, what they pay for it today "

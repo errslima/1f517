@@ -132,11 +132,10 @@ class Checks(unittest.TestCase):
         return evidence.facts({"shows": "payment", "speaker": "customer", "kind": "budget", **answer}, {"quote": quote, "year": year, "who": None})
 
     def test_a_sellers_price_is_a_listed_price(self):
-        for claimed in ("list_price", "purchase", "budget", "would_pay"):
-            with self.subTest(claimed=claimed):
-                got = self.facts(SELLER, speaker="seller", kind=claimed, amount_from=900, amount_to=900, currency="EUR", unit="project")
-                self.assertEqual((got["kind"], got["amount_from"], got["amount_to"], got["currency"], got["unit"]), ("list_price", 900, 900, "EUR", "project"))
-        self.assertEqual(self.facts("We did this for a bakery last year.", speaker="seller", kind="purchase")["kind"], "unknown")
+        got = self.facts(SELLER, speaker="seller", kind="list_price", amount_from=900, amount_to=900, currency="EUR", unit="project")
+        self.assertEqual((got["kind"], got["amount_from"], got["amount_to"], got["currency"], got["unit"]), ("list_price", 900, 900, "EUR", "project"))
+        for claimed in ("purchase", "budget", "would_pay"):  # "our client paid € 900": a seller can't speak for a buyer
+            self.assertEqual(self.facts(SELLER, speaker="seller", kind=claimed)["kind"], "unknown")
         self.assertEqual(self.facts("Ask us for our rates.", speaker="seller", kind="list_price")["kind"], "unknown")
 
     def test_an_amount_that_is_not_in_the_quote_is_unknown(self):
@@ -218,7 +217,7 @@ class Sorting(EvidenceCase):
     def test_a_listed_price_shows_as_one(self):
         idea = self.idea(quotes=[("https://shop.example/prices", SELLER)])
         evolver.collect_evidence(self.conn)
-        self.sort({"Our": {"shows": "payment", "speaker": "seller", "kind": "purchase", "amount_from": 900, "amount_to": 900, "currency": "EUR", "unit": "project"}})
+        self.sort({"Our": {"shows": "payment", "speaker": "seller", "kind": "list_price", "amount_from": 900, "amount_to": 900, "currency": "EUR", "unit": "project"}})
         with self.conn:
             self.conn.execute("INSERT INTO generations (id, started_at) VALUES (2, '2027-01-01')")
         evolver.write_digest(self.conn)
