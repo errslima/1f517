@@ -278,7 +278,7 @@ def evidence_counts(conn) -> dict[int, dict]:
     """Idea -> what its dossier holds, counted per buyer or seller (evidence.tally)."""
     import evidence
     rows: dict[int, list] = {}
-    for r in conn.execute("SELECT e.id, e.idea, e.url, e.verdict, e.triage, e.kind, e.party, e.party_sure FROM evidence e JOIN findings f ON f.id=e.idea"
+    for r in conn.execute("SELECT e.id, e.idea, e.url, e.verdict, e.kind, e.party, e.party_sure FROM evidence e JOIN findings f ON f.id=e.idea"
                           f" WHERE f.status IN ('elite', 'declined') AND e.verdict IN ({','.join('?' * len(evidence.SHOWN))})", evidence.SHOWN):
         rows.setdefault(r["idea"], []).append(r)
     return {idea: evidence.tally(quotes) for idea, quotes in rows.items()}
@@ -579,15 +579,16 @@ def quote_links(ids: list[int], shown: set[int]) -> str:
 WHERE_FOUND = {"page": "found on the page", "search_excerpt": "found in the text of a search result"}
 
 
-def quote_item(q, english: dict, buttons: bool, in_group: dict[int, int]) -> str:
-    """A quote of the dossier, with what is known about it. `in_group`: quote -> the first quote from the same buyer or seller."""
+def quote_item(q, english: dict, buttons: bool, in_group: dict[int, int], doubtful: set[int]) -> str:
+    """A quote of the dossier, with what is known about it. `in_group`: quote -> the first quote from the same buyer or
+    seller. `doubtful`: the buyers and sellers that may be counted already (evidence.parties)."""
     import evidence
     known = []
-    if q["triage"] == "done":
+    if q["kind"] is not None:
         known = [evidence.price_text(q) and f"<strong>{e(evidence.price_text(q))}</strong>", e(q["who"]), e(q["market"]), e(q["dated"])]
         if q["id"] in in_group:
             known.append(f'<a href="#q{in_group[q["id"]]}">same {"seller" if q["speaker"] == "seller" else "buyer or job"} as this quote</a>')
-        elif not q["party_sure"] and q["kind"] in ("budget", "purchase", "list_price") and q["party"] is not None:
+        elif q["party"] in doubtful:
             known.append(f'perhaps from a {"seller" if q["kind"] == "list_price" else "buyer"} that is counted already')
     elif q["triage"] == "failed":
         known = ["could not be sorted"]
@@ -634,12 +635,13 @@ def dossier_html(r, quotes: list, english: dict) -> str:
     in_group: dict[int, int] = {}
     parts = []
     for verdict, kinds, title in DOSSIER_PARTS:
-        group = [q for q in quotes if q["verdict"] == verdict and (not kinds or ((q["kind"] if q["triage"] == "done" else None) or "unknown") in kinds)]
+        group = [q for q in quotes if q["verdict"] == verdict and (not kinds or (q["kind"] or "unknown") in kinds)]
         for q in group:
             if q["party"] is not None and first.setdefault(q["party"], q["id"]) != q["id"]:
                 in_group[q["id"]] = first[q["party"]]
         if group:
-            items = "".join(quote_item(q, english, r["status"] == "elite", in_group) for q in group)
+            doubtful = {p for kind in kinds or () for p in evidence.parties(quotes, kind)[1]}
+            items = "".join(quote_item(q, english, r["status"] == "elite", in_group, doubtful) for q in group)
             parts.append(f'<h3>{title}</h3><ul class="quotes">{items}</ul>')
     return f"<h2>Dossier</h2><dl>{rows}</dl>{''.join(parts)}" if rows or parts else ""
 

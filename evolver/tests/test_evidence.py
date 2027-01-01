@@ -148,11 +148,15 @@ class Checks(unittest.TestCase):
         self.assertEqual(self.facts("I would pay good money for this.", kind="would_pay", currency="EUR", unit="month")["currency"], None)
 
     def test_separators_make_no_difference(self):
-        for quote in ("€ 1.200 a month", "EUR 1,200.00", "1 200 €", "1\u202f200 €", "€1200,-", "€1.2k", "1'200 euro"):
+        for quote in ("€ 1.200 a month", "EUR 1,200.00", "1 200 €", "1\u202f200 €", "€1200,-", "€1.2k", "1'200 euro", "1200EUR/month"):
             with self.subTest(quote=quote):
                 self.assertEqual(self.facts(quote, amount_from=1200, amount_to=1200, currency="EUR")["amount_from"], 1200)
         self.assertEqual(self.facts("€0.055 per word", amount_from=0.055, amount_to=0.055, currency="EUR", unit="item")["amount_from"], 0.055)
         self.assertEqual(self.facts("€1.250,50", amount_from="1250.50")["amount_from"], 1250.5)
+        for quote, amount in (("€1.2 million", 1_200_000), ("1,5 mln euro", 1_500_000), ("2 miljoen", 2_000_000)):
+            self.assertEqual(self.facts(quote, amount_from=amount)["amount_from"], amount)
+            self.assertIsNone(self.facts(quote, amount_from=amount / 1e6)["amount_from"])
+        self.assertIsNone(self.facts("€5m", amount_from=5)["amount_from"])
         self.assertIsNone(self.facts("They take 30% of it", amount_from=30)["amount_from"])
 
     def test_the_currency_has_to_be_in_the_quote_too(self):
@@ -246,8 +250,24 @@ class Sorting(EvidenceCase):
                    "Someone": {"shows": "payment", "kind": "budget"}, "Café": {"shows": "payment", "kind": "budget", "different": True}})
         rows = evolver.dossier_rows(self.conn, idea)
         self.assertEqual([r["party"] for r in rows], [ids[0], ids[0], ids[2], ids[3]])
-        self.assertEqual(evidence.tally(rows)["budget"], (1, 2))
-        self.assertIn("1 budget (2 more, perhaps from the same buyer)", evidence.in_words(evidence.tally(rows)))
+        self.assertEqual(evidence.tally(rows)["budget"], (2, 1))
+        self.assertIn("2 budgets (1 more, perhaps from the same buyer)", evidence.in_words(evidence.tally(rows)))
+        with Site() as site:
+            items = site.get(f"/finding/{idea}").text.split('<li class="verified" id="q')[1:5]
+        self.assertEqual(["perhaps from a buyer" in i for i in items], [False, False, True, False])
+        self.assertIn(f'href="#q{ids[0]}">same buyer or job as this quote', items[1])
+
+    def test_the_first_of_a_kind_always_counts(self):
+        """The model has nothing to compare the first quote with, so it doesn't say that it is from someone else."""
+        for said, expected in (((None,), (1, 0)), ((None, True, True), (3, 0)), ((None, True, 1), (2, 0)), ((None, True, None), (2, 1)), ((None, None), (1, 1)),
+                               ((None, 0), (1, 0)), ((True, None), (1, 1)), ((None, None, True), (2, 1))):
+            with self.subTest(said=said):
+                idea = self.idea()
+                ids = [self.quote(idea, f"Shop {n} wants help.", triage="pending", verdict="payment", weighed=1) for n in range(len(said))]
+                self.sort({f"Shop {n}": {"shows": "payment", "kind": "budget", **({"different": True} if s is True else {} if s is None else {"same_as": ids[s]})}
+                           for n, s in enumerate(said)})
+                rows = self.conn.execute("SELECT * FROM evidence WHERE idea=?", (idea,)).fetchall()
+                self.assertEqual(evidence.tally(rows[::-1])["budget"], expected)
 
     def test_short_texts_and_strange_links_join_nobody(self):
         idea, other = self.idea(), self.idea("Another")
@@ -528,6 +548,19 @@ class Holds(EvidenceCase):
         self.assertEqual(json.loads(self.finding(idea)["hold"])["quotes"], [new])
         self.assertTrue(evidence.on_hold(self.finding(idea)))
 
+    def test_lifting_also_goes_for_quotes_that_were_not_sorted_yet(self):
+        ids = self.old_database()
+        self.upgrade()
+        idea = ids["strong"]
+        first = self.quote(idea, COVERED, triage="pending")
+        self.sort({"Support": {"shows": "against", "serious": True}})
+        self.assertEqual(json.loads(self.finding(idea)["hold"])["quotes"], [first])
+        evidence.lift_hold(self.conn, idea)
+        with fake_claude({"triage": answering({"Onze leverancier": {"shows": "against", "serious": True}})}):  # an older quote, on the page all along
+            evidence.sort_older(self.conn, 50)
+        self.assertEqual(self.row(ids["unfiled_quote"])["serious"], 1)
+        self.assertIsNone(evidence.on_hold(self.finding(idea)))
+
     def test_no_test_plan_while_on_hold_and_the_others_dont_wait(self):
         early = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=2)).isoformat(timespec="seconds")
         idea, quote = self.held(vote=1, voted_at=early)
@@ -579,6 +612,7 @@ class CheckAgain(EvidenceCase):
                 site.post("/check-quote", {"quote": wrong})
                 self.assertIn("can&#x27;t be checked again", site.get("/ideas").text)
         self.assertEqual((self.row(quote)["triage"], self.row(quote)["kind"]), ("pending", "purchase"))  # what was known stays until there is an answer
+        self.assertEqual(evidence.tally(evolver.dossier_rows(self.conn, idea))["purchase"], (1, 0))
         seen = self.review(lambda i: {"gap": [q["id"] for q in i["filed_evidence"] if q.get("doubted")]}, We_are={"shows": "payment", "kind": "budget"})
         self.assertEqual([(q["id"], q.get("doubted")) for q in seen[0]["filed_evidence"]], [(quote, True), (keep, None)])
         self.assertEqual((self.row(quote)["verdict"], self.row(quote)["kind"], self.row(quote)["flagged"], self.row(quote)["weighed"]), ("gap", "budget", None, 2))

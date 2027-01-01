@@ -52,7 +52,8 @@ TRIAGE_SYSTEM = (Path(__file__).parent / "prompts" / "triage.md").read_text()
 
 _NUMBER = re.compile(
     r"(?<!\d)(?<!\d[.,])(\d{1,3}(?:[ '’]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d+)*)(?![\d%])(?!\s*(?:%|percent|procent|prozent|pour ?cent))"
-    r"(\s?k(?![^\W\d_])|\s(?:thousand|duizend|tausend|mille|mila|mil)(?![^\W\d_]))?", re.I)
+    r"(?:(?:(?P<thousand>\s?k|\s(?:thousand|duizend|tausend|mille|mila|mil))|(?P<million>\s?(?:mln|mio|millions?|miljoen|millionen|mill[oó]n(?:es)?|milh[oõã][eo]s?|milion[ei]))"
+    r"|(?P<vague>\s?(?:m|bn|mrd|billions?|miljard|milliarden?))(?![^\W\d_]))?", re.I)
 
 
 def _value(digits: str) -> float | None:
@@ -75,11 +76,13 @@ def _numbers(text: str) -> list[tuple[int, int, float]]:
     found = []
     for m in _NUMBER.finditer(text):
         value = _value(m[1])
-        if value is None:
+        if value is None or m["vague"]:  # "5m" can be five million or five metres
             continue
         # In "€2-3k" the first number is in thousands too.
-        if m[2] or re.match(r"\s?[-–]\s?\d+(?:[.,]\d)?\s?k(?![^\W\d_])", text[m.end():], re.I):
+        if m["thousand"] or re.match(r"\s?[-–]\s?\d+(?:[.,]\d)?\s?k(?![^\W\d_])", text[m.end():], re.I):
             value *= 1000
+        elif m["million"]:
+            value *= 1_000_000
         found.append((m.start(), m.end(), round(value, 4)))
     return found
 
@@ -241,17 +244,20 @@ def regroup(conn, idea: int) -> None:
     conn.executemany("UPDATE evidence SET party=? WHERE id=?", [(ids[0], i) for ids in groups.values() for i in ids])
 
 
+def parties(rows, kind: str) -> tuple[list[int], list[int]]:
+    """The buyers or sellers behind the filed quotes of one kind: those that are surely different ones, and those that may
+    be someone counted already. The first of a kind always counts: there was nobody to compare it with."""
+    sure = {r["party"] or r["id"]: r["party_sure"] for r in rows if r["verdict"] in IN_DOSSIER and r["kind"] == kind}
+    found = sorted(sure)
+    return [p for p in found if p == found[0] or sure[p]], [p for p in found if p != found[0] and not sure[p]]
+
+
 def tally(rows) -> dict:
     """What a dossier holds, counted per buyer or seller and not per page. `rows` are quotes of one idea. Each kind gives
     (how many for certain, how many more that may be someone already counted)."""
     filed = [r for r in rows if r["verdict"] in IN_DOSSIER]
-    out: dict = {"pages": len({r["url"] for r in filed}), "unsorted": sum(r["triage"] != "done" for r in filed),
-                 "waiting": sum(r["verdict"] == "new" for r in rows)}
-    for kind in KINDS:
-        parties = {r["party"] or r["id"]: r["party_sure"] for r in filed if r["triage"] == "done" and r["kind"] == kind}
-        certain = sum(map(bool, parties.values())) or min(1, len(parties))  # if anyone at all, then at least one
-        out[kind] = (certain, len(parties) - certain)
-    return out
+    return {"pages": len({r["url"] for r in filed}), "unsorted": sum(r["kind"] is None for r in filed), "waiting": sum(r["verdict"] == "new" for r in rows),
+            **{kind: tuple(map(len, parties(filed, kind))) for kind in KINDS}}
 
 
 KIND_LABELS = {"purchase": "paid for outside work", "budget": "asks for outside work", "would_pay": "would pay", "list_price": "listed price",
@@ -525,7 +531,7 @@ def priority(conn) -> list[int]:
 
 def described(r) -> dict:
     """What triage found out about a quote, for a prompt."""
-    if r["triage"] != "done":
+    if r["kind"] is None:
         return {}
     out = {k: r[k] for k in ("speaker", "kind", "who") if r[k] and r[k] != "unknown"}
     if price_text(r):
@@ -592,7 +598,7 @@ def backlog(conn) -> dict:
 
 def label(r) -> str:
     """A quote's heading and what is known about the money, for the digest: 'payment, listed price, EUR 900 per project'."""
-    if r["triage"] != "done":
+    if r["kind"] is None:
         return f"{r['verdict']}, not sorted yet"
     return ", ".join(filter(None, (r["verdict"], KIND_LABELS.get(r["kind"]) if r["kind"] != "complaint" else "", price_text(r))))
 
