@@ -307,10 +307,18 @@ def unweighed(row) -> bool:
     return row["weighed"] is None and (row["verdict"] == "new" or row["verdict"] == "need" and own(row))
 
 
-def pending(conn, older: bool = False, first: tuple = ()) -> list:
+def in_test(conn) -> set[int]:
+    """Ideas that the person is trying out on real buyers, or is about to."""
+    return {r[0] for r in conn.execute("SELECT COALESCE(f.merged_into, f.id) FROM experiments x JOIN offer_versions v ON v.id=x.version_id"
+                                       " JOIN offers o ON o.id=v.offer_id JOIN findings f ON f.id=o.finding_id"
+                                       " WHERE x.status != 'closed' AND x.archived_at IS NULL")}
+
+
+def pending(conn, older: bool = False) -> list:
     """Quotes of ideas in the pool that still have to be sorted. New ones: what the person wants checked again, then
-    the oldest. `older`: those from before quotes were sorted, the ideas in `first` and the marked ones before the best."""
+    the oldest. `older`: those from before quotes were sorted, for ideas in a test first, then marked ones, then the best."""
     if older:
+        first = in_test(conn)
         rows = conn.execute(f"SELECT e.*, f.vote, f.score FROM evidence e JOIN findings f ON f.id=e.idea WHERE f.status='elite'"
                             f" AND e.triage IS NULL AND e.verdict IN {_SHOWN_SQL} ORDER BY f.score DESC, e.idea, e.id").fetchall()
         return sorted(rows, key=lambda r: (r["idea"] not in first, r["vote"] != 1))
@@ -425,12 +433,13 @@ def sort_new(conn, generation: int) -> None:
         evolver.log(f"gen {generation}: sorted {done} of {len(asked)} new quotes; {len(pending(conn))} wait")
 
 
-def sort_older(conn, most: int, stop=lambda: False, first: tuple = ()) -> int:
-    """During the rest: quotes from before they were sorted, at most so many. Returns how many were done."""
+def sort_older(conn, most: int, stop=lambda: False) -> int:
+    """During the rest: quotes from before quotes were sorted, at most so many. Scores stay as they are until an idea's next
+    review. Returns how many were done."""
     asked: set[int] = set()
     done = failures = 0
     while len(asked) < most and failures < 2 and not stop():
-        batch = next_batch(pending(conn, older=True, first=first), asked, min(TRIAGE_QUOTES, most - len(asked)))
+        batch = next_batch(pending(conn, older=True), asked, min(TRIAGE_QUOTES, most - len(asked)))
         if not batch:
             break
         asked |= {r["id"] for quotes in batch.values() for r in quotes}

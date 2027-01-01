@@ -649,6 +649,109 @@ class CheckAgain(EvidenceCase):
         self.assertEqual((evidence.flag(self.conn, quote), evidence.flag(self.conn, thrown_out)), (None, None))
 
 
+class Backfill(EvidenceCase):
+    """Quotes from before quotes were sorted get their facts while the loop rests."""
+
+    def older(self, title: str, score: float, count: int = 1, **more) -> tuple[int, list[int]]:
+        idea = self.idea(title, score, **more)
+        return idea, [self.quote(idea, f"{title} complaint number {n}, every single month.", verdict="need", generation=1) for n in range(count)]
+
+    def sorted_now(self) -> set[int]:
+        return {r[0] for r in self.conn.execute("SELECT id FROM evidence WHERE triage='done'")}
+
+    def rest(self, replies: dict) -> list:
+        """One rest, right after a generation, that the admin page cuts short once the chores are done."""
+        with self.conn:
+            self.conn.execute("INSERT INTO generations (id, started_at, finished_at) VALUES (1, ?, ?)", (evolver.now_iso(), evolver.now_iso()))
+        with fake_claude(replies) as calls, mock.patch.object(evolver, "wait", return_value=True):
+            evolver.rest(self.conn)
+        return calls
+
+    def all_need(self, prompt):
+        return {"results": [{"id": q["id"], "shows": "need", "speaker": "customer", "kind": "complaint"} for i in listed(prompt, "## Ideas (") for q in i["quotes"]]}
+
+    def test_ideas_in_a_test_go_first_then_marked_ones_then_the_best(self):
+        _, best = self.older("Best", 8.5)
+        _, marked = self.older("Marked", 6.0, vote=1)
+        tested, in_test = self.older("Tested", 5.5)
+        closed, after = self.older("Closed", 5.2)
+        with self.conn:
+            for n, (idea, status) in enumerate(((tested, "active"), (closed, "closed")), 1):
+                self.conn.execute("INSERT INTO offers (id, finding_id, title, created_at, request_id) VALUES (?, ?, 'x', '', ?)", (n, idea, n))
+                self.conn.execute("INSERT INTO offer_versions (id, offer_id, revision, written_by, created_at, changed_at, request_id)"
+                                  " VALUES (?, ?, 1, 'user', '', '', ?)", (n, n, n))
+                self.conn.execute("INSERT INTO experiments (version_id, status, created_at, request_id) VALUES (?, ?, '', ?)", (n, status, n))
+        with fake_claude({"triage": self.all_need}):
+            for expected in (in_test, marked, best, after):
+                before = self.sorted_now()
+                self.assertEqual(evidence.sort_older(self.conn, 1), 1)
+                self.assertEqual(self.sorted_now() - before, set(expected))
+            self.assertEqual(evidence.sort_older(self.conn, 1), 0)
+
+    def test_it_keeps_to_its_limit_and_stops_when_asked(self):
+        self.older("Busy", 7.0, 100)
+        with fake_claude({"triage": self.all_need}) as calls:
+            self.assertEqual(evidence.sort_older(self.conn, 50), 50)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(evidence.sort_older(self.conn, 50, stop=lambda: len(calls) == 3), 40)  # asked to stop during its first call
+            self.assertEqual(evidence.sort_older(self.conn, 50, stop=lambda: True), 0)
+        self.assertEqual((len(calls), len(self.sorted_now())), (3, 90))
+
+    def test_the_usage_limit_halfway_keeps_what_was_done(self):
+        self.older("Busy", 7.0, 90)
+        calls = []
+
+        def limited(prompt):
+            calls.append(prompt)
+            if len(calls) > 1:
+                raise LIMIT
+            return self.all_need(prompt)
+        self.rest({"triage": limited, "translate": {"results": []}})
+        self.assertEqual((len(calls), len(self.sorted_now())), (2, 40))
+        self.assertEqual(self.conn.execute("SELECT SUM(tries) FROM evidence").fetchone()[0], 0)  # a limit is no failed attempt
+
+    def test_zero_turns_it_off(self):
+        self.older("Busy", 7.0, 3)
+        with Site() as site:
+            page = site.get("/settings")
+            self.assertEqual(page.form("settings").fields["backfill_quotes"], "160")
+            site.submit(page.form("settings"), backfill_quotes="0")
+        self.assertEqual(evolver.get_settings(self.conn)["backfill_quotes"], 0)
+        self.assertNotIn("triage", [c.role for c in self.rest({"translate": {"results": []}})])
+        self.assertEqual(self.sorted_now(), set())
+
+    def test_a_rest_sorts_an_old_database_and_leaves_every_score_alone(self):
+        self.old_database()
+        self.upgrade()
+        kept = "SELECT id, score, peak, history, stalled, reviewed_gen, status, recheck, vote FROM findings ORDER BY id"
+        before = [tuple(r) for r in self.conn.execute(kept)]
+        waiting = {r["id"] for r in evidence.pending(self.conn, older=True)}
+        self.assertTrue(waiting)
+        with self.conn:
+            self.conn.execute("DELETE FROM generations")
+            self.conn.execute("UPDATE evidence SET year=2026 WHERE year IS NULL")
+        self.rest({"triage": self.all_need, "translate": {"results": []}})
+        self.assertEqual(self.sorted_now(), waiting)
+        self.assertEqual([tuple(r) for r in self.conn.execute(kept)], before)
+
+    def test_an_own_quote_moves_to_its_heading_and_a_reviewed_one_stays(self):
+        idea = self.idea(quotes=[])
+        mine = self.quote(idea, JOB, verdict="need", source_finding=idea, generation=1)
+        reviewed = self.quote(idea, SELLER, verdict="gap", generation=1)
+        answer = {"shows": "payment", "speaker": "customer", "kind": "budget"}
+        with fake_claude({"triage": lambda p: {"results": [{"id": q["id"], **answer} for i in listed(p, "## Ideas (") for q in i["quotes"]]}}):
+            evidence.sort_older(self.conn, 10)
+        self.assertEqual((self.row(mine)["verdict"], self.row(reviewed)["verdict"]), ("payment", "gap"))
+
+    def test_quotes_without_an_answer_are_left_alone_after_three_rests(self):
+        _, quotes = self.older("Odd", 7.0, 2)
+        with fake_claude({"triage": {"results": []}}) as calls:
+            for _ in range(5):
+                evidence.sort_older(self.conn, 10)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual([(self.row(q)["triage"], self.row(q)["verdict"]) for q in quotes], [("failed", "need")] * 2)
+
+
 class OtherChores(EvidenceCase):
     def test_quotes_that_wait_are_dated_and_translated_too(self):
         idea = self.idea(score=7.5)
