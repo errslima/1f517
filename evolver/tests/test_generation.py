@@ -182,6 +182,7 @@ class Generations(Case):
         self.assertIn((ALLERGENS, "The label printer they sell for this jams all the time.", "gap"), got["evidence"])
         self.assertEqual([b[1] for b in got["briefs"]], ["explore", "explore", "jobs", "jobs", "develop", "develop", "explore", "mutate"])
         self.assertEqual(got["generations"], [(1, True, 7.0, 6.2, got["generations"][0][4]), (2, True, 7.4, 6.4, "The tills look best.")])
+        self.assertEqual({r["matched"] for r in self.conn.execute("SELECT matched FROM evidence")}, {"page"})
         digest = (self.data / "digest.md").read_text()
         self.assertLess(digest.index(TILL), digest.index(STOCK))
         self.assertIn("My supplier checks the till for free", digest)
