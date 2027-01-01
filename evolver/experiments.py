@@ -356,6 +356,20 @@ def save_experiment(conn, request: str, version_id: int, plan: dict, start: bool
         return key
 
 
+def take_version(conn, key: int, version_id: int) -> None:
+    """Plan a test that hasn't started on another version of its offer. A plan never moves to a newer version by itself:
+    testing an older one again can be on purpose."""
+    with transaction(conn):
+        row, wanted = _row(conn, "experiments", key, "test"), _row(conn, "offer_versions", version_id, "version of an offer")
+        if row["version_id"] == version_id:
+            return
+        if row["status"] != "draft":
+            raise Refused("This test has started, so it keeps the version it began with.")
+        if version(conn, row["version_id"])["offer_id"] != wanted["offer_id"]:
+            raise Refused("That version belongs to another offer.")
+        conn.execute("UPDATE experiments SET version_id=? WHERE id=?", (version_id, key))
+
+
 def _start(conn, request: str, key: int, terms, values: dict, second: bool) -> None:
     lacking = missing(terms)
     if lacking:

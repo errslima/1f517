@@ -169,6 +169,48 @@ class Walkthrough(Pages):
         self.assertRegex(table, r"Buyers contacted</th><td>3</td><td>1</td>")
         self.assertRegex(table, r"Money received</th><td>€0</td><td>€0</td>")
 
+    def test_a_plan_for_an_older_version_says_so(self):
+        offer = self.offer()
+        test = self.trial(offer)
+        self.send(self.get(f"/experiment/{test}").form("/experiments/review"))
+        page = self.send(self.get(f"/experiment/{test}").form("/experiments/close"), decision="repeat", reason="Too few people to tell.")
+        again = f"/offer/{offer}/test?version=1"
+        self.assertIn(f'href="{again}">Test the same version again', page.text)
+        self.assertNotIn("the offer is now at version", self.get(again).text)
+        plan = self.trial(path=again, then="save", question="Typed for the plan")
+        self.assertNotIn("the offer is now at version", self.get(f"/experiment/{plan}").text)
+        self.send(self.get(f"/offer/{offer}/edit").form("/offers/save"), deliverable="two months checked", fee="700", sales="2")
+
+        # Both a saved plan and one that isn't saved yet show the old text, and that there is a newer one.
+        for path in (f"/experiment/{plan}", again):
+            page = self.get(path)
+            self.assertIn("This plan is for version 1, and the offer is now at version 2.", page.text)
+            self.assertIn("one month checked", page.text)
+            self.assertNotIn("two months checked", page.text)
+        self.assertIn(f'href="/offer/{offer}/test?version=2">Take version 2', page.text)
+        page = self.get(f"/offer/{offer}/test?version=2")
+        self.assertNotIn("the offer is now at version", page.text)
+
+        page = self.send(self.get(f"/experiment/{plan}").form("/experiments/version"))
+        self.assertEqual(page.location, f"/experiment/{plan}")
+        self.assertIn("two months checked", page.text)
+        self.assertNotIn("the offer is now at version", page.text)
+        form = page.form("/experiments/save")
+        self.assertEqual(form.fields["question"], "Typed for the plan")
+        self.send(form, then="start")
+        got = x.experiment(self.conn, plan)
+        self.assertEqual((got["status"], got["revision"], got["fee_cents"], json.loads(got["forecast"])["base"]["sales"]), ("active", 2, 70000, 2))
+        self.assertNotIn("/experiments/version", self.get(f"/experiment/{plan}").text)
+
+    def test_testing_the_older_version_on_purpose(self):
+        offer = self.offer()
+        test = self.trial(offer)
+        plan = self.trial(path=f"/offer/{offer}/test?version=1", then="save")
+        self.send(self.get(f"/offer/{offer}/edit").form("/offers/save"), fee="700")
+        self.send(self.get(f"/experiment/{test}").form("/experiments/review"))
+        self.send(self.get(f"/experiment/{plan}").form("/experiments/save"), then="start")
+        self.assertEqual(x.experiment(self.conn, plan)["revision"], 1)
+
     def test_closing_without_a_sale(self):
         test = self.trial()
         self.person(test)

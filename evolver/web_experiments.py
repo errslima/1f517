@@ -356,9 +356,15 @@ def page_plan(conn, version, offer, query: dict, message: str, error: str, kept:
     expected = (f"<h2>What you expect</h2>{results_table([(name, figures(c, target)) for name, c in cases], target)}" if cases else
                 f'<p class="muted">You haven’t written down what you expect yet. <a href="{url(f"offer/{offer["id"]}/edit")}">Add an estimate to the offer</a> to compare it with the result later.</p>')
     needs = f'<p class="error">The offer doesn’t say {e(" or ".join(lacking))} yet. <a href="{url(f"offer/{offer["id"]}/edit")}">Fill that in first.</a></p>' if lacking else ""
+    last, moved = x.versions(conn, offer["id"])[-1], ""
+    if last["id"] != version["id"]:
+        take = (button_form("experiments/version", f"Take version {last['revision']}", back, "secondary", experiment=test["id"], version=last["id"]) if test else
+                f'<a class="button secondary" href="{url(f"offer/{offer["id"]}/test?version={last["id"]}")}">Take version {last["revision"]}</a>')
+        moved = (f'<div class="due-note">This plan is for version {version["revision"]}, and the offer is now at version {last["revision"]}. '
+                 f'You can test version {version["revision"]} all the same, or take the newer one. {take}</div>')
     away = button_form("experiments/archive", "Put this plan away", "experiments", "link", experiment=test["id"]) if test else ""
     body = f"""<p><a href="{url(f'offer/{offer["id"]}')}">← The offer</a></p>{flash_html(message, error)}
-<section class="card"><h1>Plan a test of “{e(offer['title'])}”</h1>{needs}
+<section class="card"><h1>Plan a test of “{e(offer['title'])}”</h1>{moved}{needs}
 <p class="muted">Version {version['revision']}. When you start, the offer and what you expect of it are kept as they are now.</p>
 {facts(terms(version))}{expected}</section>
 <section class="card"><h2>The test</h2>{copy}{fill.start(back, version=version["id"], experiment=test["id"] if test else None)}
@@ -913,6 +919,12 @@ def action_save_test(conn, form: dict) -> tuple[str, str]:
     return "The test has started. Write down everything you do for it, also what leads to nothing." if start else "The plan is saved. Nothing has started yet.", f"experiment/{key}"
 
 
+def action_take_version(conn, form: dict) -> tuple[str, str]:
+    key, wanted = _number(form.get("experiment")) or 0, _number(form.get("version")) or 0
+    x.take_version(conn, key, wanted)
+    return f"This plan is now for version {x.version(conn, wanted)['revision']}.", f"experiment/{key}"
+
+
 def action_archive_test(conn, form: dict) -> tuple[str, str]:
     x.archive_draft(conn, _number(form.get("experiment")) or 0)
     return "The plan is put away.", "experiments"
@@ -983,6 +995,7 @@ def action_withdraw(conn, form: dict) -> tuple[str, str]:
 
 ACTIONS = {
     "/offers/save": action_save_offer, "/offers/archive": action_archive_offer, "/experiments/save": action_save_test, "/experiments/archive": action_archive_test,
+    "/experiments/version": action_take_version,
     "/experiments/next": action_next, "/experiments/review": action_review, "/experiments/continue": action_continue, "/experiments/close": action_close,
     "/experiments/reopen": action_reopen, "/prospects/add": action_add_person, "/prospects/edit": action_edit_person, "/entries/add": action_log,
     "/entries/correct": action_correct, "/entries/withdraw": action_withdraw,
