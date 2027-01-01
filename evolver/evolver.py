@@ -3,19 +3,24 @@
 
 Each generation:
   1. Planning: most briefs explore the least-searched cells of a niche grid (industry × customer type
-     × region, see grid.py); an Opus call writes the rest, building on the idea pool (develop / mutate).
+     × region, see grid.py); an Opus call writes the rest: a follow-up for the ideas whose turn it is (develop),
+     and briefs that look for a better idea next to a strong one (mutate).
   2. Haiku workers (`claude -p --model haiku`) each take a brief, search and read the web (webtools.py)
      and return findings with verbatim evidence quotes, which are checked against the pages.
   3. Opus judges the findings in batches, scores them and places each in the grid. The pool keeps up to
      three different ideas per industry × customer cell (MAP-Elites), so many niches survive side by side.
   4. Dossiers: every idea in the pool collects the verified evidence its follow-ups found, for and against.
-     Opus files the new evidence and scores the whole dossier again. An idea whose score has not improved
-     after two rounds of follow-up rests, which frees its workers for other ideas and new cells.
-  5. Reshaping: when an idea comes to rest, Opus rewrites it around the gap its evidence does show, retires
+     Opus files the new evidence and scores the whole dossier again. Every idea gets one follow-up before any idea
+     gets a second; an idea whose score did not improve rests.
+  5. Reshaping: when a weak idea comes to rest, Opus rewrites it around the gap its evidence does show, retires
      it, or keeps it as it is. A rewritten idea is judged like a new one.
+
+Scores stand for demand alone. How well an idea suits the person who would run it, what they think of it, and a plan
+for testing the ideas they like are in personal.py.
 
 Evidence may be in any language; everything else is in English. Before judging, a Haiku call puts findings that a
 worker wrote in another language into English; between generations it translates the quotes for the admin pages.
+Quotes carry the year they were written where the page tells (dates.py): old ones count for less.
 
 State lives in SQLite, so the loop resumes where it stopped, e.g. after a usage-limit pause.
 
@@ -46,6 +51,7 @@ from collections import Counter
 from pathlib import Path
 
 import claude_auth
+import dates
 import grid as gridlib
 import webtools
 from claude_auth import save_secret
@@ -54,6 +60,9 @@ from jsonfix import extract_json
 if __name__ == "__main__":
     # web.py does `import evolver`; make that the running module, not a second copy with its own state.
     sys.modules.setdefault("evolver", sys.modules[__name__])
+
+import personal  # noqa: E402 - it imports this module in turn
+from personal import marked, rank, suits  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("EVOLVER_DATA", ROOT / "data"))
@@ -82,23 +91,31 @@ SETTINGS_DEFAULTS = {
     "home_share": 0.0,         # share of the exploring workers for the first region in the grid (0: all regions alike)
     "min_elite_score": 5.0,    # a finding needs at least this score to enter the idea pool
     "ideas_per_cell": 3,       # how many different ideas an industry × customer cell can hold
-    "jobs_share": 0.35,        # share of the exploring workers that start from paid jobs on job boards
-    "rest_after": 2,           # follow-up rounds without a better score before an idea rests
+    "jobs_share": 0.35,        # share of the exploring workers that start from work people pay for
+    "rest_after": 1,           # follow-up rounds without a better score before an idea rests
+    "profile": {},             # the person who would run the services, in their own words (personal.PROFILE)
 }
 
-BRIEFS_PER_IDEA = 3        # per generation
-PLAN_BEST, PLAN_FRESH = 35, 25  # ideas shown to the planner: the best, and the least followed up
+DEVELOP_SHARE = 0.7        # of the workers that build on ideas: one idea's follow-up each; the rest look next to strong ideas
+START_IDEAS = 20           # strong ideas shown to the planner to start from
+MARKED_ROUNDS = 3          # an idea the person marked as interesting rests only after this many rounds without a better score
 DOSSIER_QUOTES = 40        # most new quotes weighed per idea in one review
 REVIEW_IDEAS, REVIEW_QUOTES = 8, 120  # size of one dossier review call
-RESHAPE_BATCH = 5          # ideas per reshaping call
+LEADER, STRAY_QUOTES = 6.5, 3  # without a follow-up, only an idea below this score with this many new quotes is scored again
+OLD_SHARE, RECHECKS = 1 / 3, 8  # an idea with this share of old quotes is scored again, at most so many per generation
+RESHAPE_BATCH, RESHAPE_BELOW = 5, 6.0  # ideas rewritten per generation; stronger ones only got worse from it
 RESHAPE_TOLERANCE = 0.5    # a rewritten idea replaces the old one if it scores at most this much lower
 FIRST_ROUND_BRIEF = (      # for a rewritten idea, if the planner writes none
     "This idea was just rewritten around a gap in its evidence and has had no research of its own yet. Find out whether the "
     "need holds in its new form: people with exactly this problem, what they pay for it today (job posts, price lists, 'I pay "
     "X for'), and what they say about the options they have. Look for evidence against it too.")
+FOLLOW_UP_BRIEF = (        # for any other idea the planner leaves out
+    "Find the evidence this idea is missing: {missing}. Look for people with exactly this problem, what they pay for it today "
+    "and what they say about the options they have, and for evidence against the idea.")
 SEARCH_BUDGET = int(os.environ.get("EVOLVER_SEARCH_BUDGET", "5"))  # searches per worker
 SEARCH_CHECK_SECONDS = 300 # how long a check of the search service stays valid
 SEARCH_RECHECK_SECONDS = 600  # the same, once it has stopped answering
+SEARCHES_A_DAY = int(os.environ.get("EVOLVER_SEARCHES_A_DAY", "3100"))  # with a key: 100,000 a month, less a small reserve
 BACKUP_REST = 3            # with Claude's own search a generation uses about 3 times more of the plan: rest longer too
 IMPROVEMENT = 0.2          # a smaller rise is noise, not progress
 TRANSLATE_TEXTS, TRANSLATE_CHARS = 40, 8000  # size of one translation call
@@ -146,7 +163,7 @@ CREATE TABLE IF NOT EXISTS findings (
 );
 CREATE TABLE IF NOT EXISTS evidence (
   id INTEGER PRIMARY KEY, idea INTEGER NOT NULL, source_finding INTEGER, brief_id INTEGER, generation INTEGER,
-  url TEXT, quote TEXT, shows TEXT, verdict TEXT NOT NULL DEFAULT 'new', UNIQUE (idea, url, quote)
+  url TEXT, quote TEXT, shows TEXT, verdict TEXT NOT NULL DEFAULT 'new', year INTEGER, UNIQUE (idea, url, quote)
 );
 CREATE TABLE IF NOT EXISTS translations (text TEXT PRIMARY KEY, english TEXT);  -- english is NULL if the text is in English
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
@@ -173,11 +190,17 @@ _MIGRATIONS = {
     # peak; reviewed_gen: last generation whose round was counted; history: JSON [[generation, score], ...]
     "findings": ["industry TEXT", "customer_type TEXT", "region TEXT", "merged_into INTEGER", "dossier TEXT",
                  "peak REAL", "stalled INTEGER NOT NULL DEFAULT 0", "reviewed_gen INTEGER", "history TEXT", "reshape TEXT",
-                 "english INTEGER NOT NULL DEFAULT 0"],  # 1: its texts were checked and are in English
-    "generations": ["top_score REAL", "top10 REAL"],
+                 "english INTEGER NOT NULL DEFAULT 0",  # 1: its texts were checked and are in English
+                 "recheck INTEGER NOT NULL DEFAULT 0",  # 1: score it again, because many of its quotes turned out old
+                 # personal.py: how well it suits the person, for which version of their profile; their vote; the test plan
+                 "fit REAL", "fit_reason TEXT", "fit_key TEXT", "vote INTEGER", "vote_note TEXT", "voted_at TEXT",
+                 "plan TEXT", "plan_at TEXT"],
+    "evidence": ["year INTEGER"],  # when the quote was written; 0: nothing on the page tells, NULL: not looked at yet
+    "generations": ["top_score REAL", "top10 REAL", "top10_you REAL"],  # top10_you: with the fit taken into account
 }
 # Finding status: new, requeue (to be judged again), elite (an idea in the pool), merged (its evidence went to the
-# idea it repeats), superseded (pushed out of a full cell), reshaped (replaced by a rewritten version), retired, dropped.
+# idea it repeats), superseded (pushed out of a full cell), reshaped (replaced by a rewritten version), retired, dropped,
+# declined (the person said it is not for them).
 # reshape: what became of an idea when it came to rest: "kept", "retired" or the id of the rewritten version.
 # Brief status: pending, done, failed, void (ran while search was down in December 2026; its cell counts as unexplored).
 # Evidence verdict: new, need, payment, gap, against (in the dossier); no (not relevant), skipped (never weighed).
@@ -366,25 +389,28 @@ def verify_evidence(evidence: list[dict], page_cache: dict, limit: int = 6, seen
     """Mark each {url, quote} as verified if the quote (ignoring case, spacing, punctuation) is on the page.
 
     Some sites, such as Reddit, cannot be opened from here. For those the text that came with the worker's search
-    results decides (`seen`). It joins separate passages of the page, so the quote must lie within one paragraph."""
+    results decides (`seen`). It joins separate passages of the page, so the quote must lie within one paragraph.
+    A verified quote gets the `year` it was written, or 0 if nothing tells."""
     checked = []
     for item in evidence[:limit]:
         url, quote = str(item.get("url", "")).strip(), str(item.get("quote", "")).strip()
-        status, squashed = "unverified", _squash(quote)
+        status, squashed, written = "unverified", _squash(quote), {}
         if url and squashed:
             if url not in page_cache:
                 try:
                     title, text = webtools.fetch_text(url)
-                    page_cache[url] = _squash(f"{title} {text}") if len(text) >= webtools.TINY_PAGE else None
+                    page_cache[url] = (_squash(f"{title} {text}"), dates.PageDates(text)) if len(text) >= webtools.TINY_PAGE else None
                 except Exception:  # noqa: BLE001
                     page_cache[url] = None
-            page, shown = page_cache[url], (seen or {}).get(webtools.page_key(url))
+            page, (shown, published) = page_cache[url], (seen or {}).get(webtools.page_key(url), ((), ""))
             if page is not None:
-                found = _on_page(squashed, page)
+                found = _on_page(squashed, page[0])
             else:
-                found = any(_on_page(squashed, _squash(paragraph)) for paragraph in shown or ())
+                found = any(_on_page(squashed, _squash(paragraph)) for paragraph in shown)
             status = "verified" if found else "unreachable" if page is None and not shown else "unverified"
-        checked.append({"url": url, "quote": quote, "status": status})
+            if found:
+                written = {"year": dates.year_written(url, quote, page and page[1], published) or 0}
+        checked.append({"url": url, "quote": quote, "status": status, **written})
     return checked
 
 
@@ -407,7 +433,7 @@ def compact_finding(row: sqlite3.Row, with_quotes: bool = False) -> dict:
     if row["industry"]:
         out["cell"] = {"industry": row["industry"], "customer": row["customer_type"], "region": row["region"]}
     if with_quotes:
-        out["evidence"] = json.loads(row["verification"] or "[]")
+        out["evidence"] = [{k: v for k, v in e.items() if k != "year" or v} for e in json.loads(row["verification"] or "[]")]
     else:
         out["sources"] = [e["url"] for e in json.loads(row["verification"] or "[]")]
     return out
@@ -524,12 +550,13 @@ def seen_file(brief: int | None) -> Path:
 
 
 def search_problem(recheck: bool = False) -> str:
-    """Why the search service cannot be used right now; empty if it works. Asked once every few minutes."""
+    """Why the search service cannot be used right now; empty if it works. Asked once every few minutes, and it gets
+    a minute to recover from a hiccup: switching to Claude's own search costs far more."""
     with _service_lock:
         valid = SEARCH_RECHECK_SECONDS if SERVICE["problem"] else SEARCH_CHECK_SECONDS
         if recheck or not SERVICE["at"] or time.monotonic() - SERVICE["at"] > valid:
             try:
-                results = webtools.search("small business owners forum", 1, retries=1, timeout=15)
+                results = webtools.search("small business owners forum", 1, retries=3, timeout=15)
                 problem = "" if results else "it returned no results"
             except Exception as e:  # noqa: BLE001
                 problem = str(e)[:300]
@@ -540,23 +567,46 @@ def search_problem(recheck: bool = False) -> str:
         return SERVICE["problem"]
 
 
-def count_searches(seconds: float) -> Counter:
-    """Searches in the last so many seconds: `keenable` (the search service) and `claude` (Claude's own search)."""
+def count_searches(since: float, until: float = float("inf")) -> Counter:
+    """Searches between two moments (Unix time): `keenable` (the search service) and `claude` (Claude's own search)."""
     counts: Counter = Counter()
     try:
-        with open(DATA / "tools.log", encoding="utf-8") as f:
+        with open(DATA / "tools.log", "rb") as f:
+            # The log is in order of time and grows by megabytes a day: look up where `since` is, and read from there.
+            low, high = 0, f.seek(0, os.SEEK_END)
+            while high - low > 100_000:
+                middle = (low + high) // 2
+                f.seek(middle)
+                f.readline()
+                written = re.match(rb'\{"t": ([\d.]+)', f.readline())
+                if written and float(written[1]) < since - 60:  # lines from two processes can be slightly out of order
+                    low = middle
+                else:
+                    high = middle
+            f.seek(low)
             for line in f:
-                if '"via": "' not in line:
+                if b'"via": "' not in line:
                     continue
                 try:
                     entry = json.loads(line)
-                except json.JSONDecodeError:
-                    continue  # a line cut short by a crash
-                if entry["t"] > time.time() - seconds:
+                except ValueError:
+                    continue  # a line cut short, by a crash or by starting halfway
+                if since < entry["t"] <= until:
                     counts[entry["via"]] += entry["n"] if entry["via"] == "claude" else 1
     except OSError:
         pass
     return counts
+
+
+def searches_left() -> int | None:
+    """Free searches left, as the service said in its last answer to a worker."""
+    try:
+        with open(DATA / "tools.log", "rb") as f:
+            f.seek(max(0, f.seek(0, os.SEEK_END) - 200_000))
+            said = re.findall(rb'"left": (\d+)\}', f.read())
+    except OSError:
+        return None
+    return int(said[-1]) if said else None
 
 
 def searches_refused(brief: int, offset: int) -> bool:
@@ -603,7 +653,7 @@ def run_worker(prompt: str, hn: bool = True, parents: list[int] | None = None, b
     for item, checked in zip(offered, verify_evidence(offered, page_cache, limit=12, seen=seen)):
         if checked["status"] == "verified":
             idea = item.get("idea") if item.get("idea") in parents else parents[0]
-            for_ideas.append((idea, checked["url"], checked["quote"], str(item.get("shows") or "")[:20]))
+            for_ideas.append((idea, checked["url"], checked["quote"], str(item.get("shows") or "")[:20], checked["year"]))
     return reply, findings, for_ideas
 
 
@@ -659,9 +709,9 @@ def run_briefs(conn, generation: int) -> None:
                      sum(c["status"] == "verified" for c in checked), json.dumps(checked, ensure_ascii=False),
                      now_iso()),
                 )
-            conn.executemany("INSERT OR IGNORE INTO evidence (idea, brief_id, generation, url, quote, shows)"
-                             " VALUES (?,?,?,?,?,?)", [(idea, brief["id"], generation, url, quote, shows)
-                                                       for idea, url, quote, shows in for_ideas])
+            conn.executemany("INSERT OR IGNORE INTO evidence (idea, brief_id, generation, url, quote, shows, year)"
+                             " VALUES (?,?,?,?,?,?,?)", [(idea, brief["id"], generation, url, quote, shows, year)
+                                                         for idea, url, quote, shows, year in for_ideas])
             conn.execute("UPDATE briefs SET status='done', notes=?, finished_at=? WHERE id=?",
                          (str(reply.get("notes") or "")[:1000], now_iso(), brief["id"]))
             conn.commit()
@@ -672,6 +722,49 @@ def run_briefs(conn, generation: int) -> None:
         raise auth_failed
     if limit_hit:
         raise limit_hit
+
+
+# --- the age of quotes -------------------------------------------------------------------------------
+
+def date_quotes(conn, stop=lambda: False) -> int:
+    """New quotes get their year when they are checked; this is for the ones filed before that. Opens each page once, the
+    best ideas first. An idea that turns out to rest on old quotes is scored again. Returns how many quotes were looked at."""
+    pages: dict[str, list[sqlite3.Row]] = {}
+    for r in conn.execute("SELECT e.id, e.idea, e.url, e.quote FROM evidence e JOIN findings f ON f.id=e.idea WHERE e.year IS NULL"
+                          f" AND f.status='elite' AND e.verdict IN ({','.join('?' * len(IN_DOSSIER))}) ORDER BY f.score DESC, e.id", IN_DOSSIER):
+        pages.setdefault(r["url"], []).append(r)
+    next_turn: dict[str, float] = {}  # per site: one page every second and a half
+    lock = threading.Lock()
+
+    def look(url: str) -> dates.PageDates | None:
+        if dates.reddit_year(url):
+            return None
+        with lock:
+            host = webtools.host_of(url)
+            turn = max(time.monotonic(), next_turn.get(host, 0.0))
+            next_turn[host] = turn + 1.5
+        time.sleep(max(0.0, turn - time.monotonic()))
+        try:
+            return dates.PageDates(webtools.fetch_text(url, timeout=15)[1])
+        except Exception:  # noqa: BLE001 - gone, refused, not a page: its year stays unknown
+            return None
+
+    urls, done = list(pages), 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        for i in range(0, len(urls), 30):
+            if stop():
+                break
+            part = urls[i:i + 30]
+            years = {r["id"]: dates.year_written(url, r["quote"], page) or 0
+                     for url, page in zip(part, pool.map(look, part)) for r in pages[url]}
+            with conn:
+                conn.executemany("UPDATE evidence SET year=? WHERE id=?", [(year, quote) for quote, year in years.items()])
+                for idea in {r["idea"] for url in part for r in pages[url]}:
+                    known = [r["year"] for r in dossier_rows(conn, idea)]
+                    if None not in known and sum(map(dates.is_old, known)) >= OLD_SHARE * len(known):
+                        conn.execute("UPDATE findings SET recheck=1 WHERE id=? AND score >= ?", (idea, RESHAPE_BELOW))
+            done += len(years)
+    return done
 
 
 # --- translation -----------------------------------------------------------------------------------
@@ -857,94 +950,119 @@ def coverage_summary(conn) -> str:
     return "\n".join(lines)
 
 
+def resting(row, rest_after: int) -> bool:
+    """Out of follow-ups: too many rounds without a better score. Ideas the person marked get more patience."""
+    return row["stalled"] >= (max(MARKED_ROUNDS, rest_after) if marked(row) else rest_after)
+
+
+def follow_up_queue(conn, pool: list[sqlite3.Row], rest_after: int) -> list[sqlite3.Row]:
+    """Whose turn it is for a follow-up: ideas the person marked, then ideas that never had one (the first follow-up
+    teaches the most), then ideas whose last one helped."""
+    had = {r[0] for r in conn.execute("SELECT DISTINCT json_extract(parents, '$[0]') FROM briefs WHERE kind='develop' AND status='done'")}
+    waiting = [r for r in pool if suits(r) and not resting(r, rest_after)]
+    return sorted(waiting, key=lambda r: (not marked(r), r["id"] in had, -rank(r)))
+
+
 def planning_entry(conn, row: sqlite3.Row) -> dict:
     out = dossier_summary(conn, row)
     out.pop("sources")
-    out["follow_up_briefs_so_far"] = conn.execute(
-        "SELECT COUNT(*) FROM briefs b, json_each(b.parents) p WHERE p.value=? AND b.status='done'", (row["id"],)).fetchone()[0]
-    out["rounds_without_improvement"] = row["stalled"]
     if on_trial(row):
-        out["rewritten"] = "needs its first round of research now"
+        out["rewritten"] = "a new version of an older idea; this is its first round of research"
+    if marked(row):
+        out["interesting"] = row["vote_note"] or "the person picked this idea"
     return out
 
 
-def planning_pool(conn, active: list[sqlite3.Row]) -> list[dict]:
-    """The strongest ideas, plus those of the rest that have had the least follow-up, rewritten ones first."""
-    entries = [planning_entry(conn, r) for r in active]
-    rest = sorted(entries[PLAN_BEST:], key=lambda x: ("rewritten" not in x, x["follow_up_briefs_so_far"], -x["score"]))
-    return entries[:PLAN_BEST] + rest[:PLAN_FRESH]
+def starting_point(conn, row: sqlite3.Row) -> dict:
+    """A strong idea as the planner needs it to think of a better one next to it."""
+    d, notes = json.loads(row["data"]), json.loads(row["dossier"] or "{}")
+    out = {"id": row["id"], "score": row["score"], **{k: d.get(k) for k in ("title", "customer", "pain", "service_idea")},
+           "cell": f"{row['industry']} × {row['customer_type']} · {row['region']}", "judge": row["reason"],
+           **{k: notes[k] for k in ("payment", "competitors") if notes.get(k)}}
+    if row["fit"] is not None:
+        out["suits_the_person"] = f"{row['fit']:g}/10: {row['fit_reason']}"
+    if marked(row):
+        out["interesting"] = row["vote_note"] or "the person picked this idea"
+    out["mutate_briefs_so_far"] = conn.execute("SELECT COUNT(*) FROM briefs WHERE kind='mutate' AND status='done'"
+                                               " AND json_extract(parents, '$[0]')=?", (row["id"],)).fetchone()[0]
+    return out
 
 
 def plan_generation(conn, generation: int) -> None:
-    """Write this generation's briefs: explore briefs for the least-searched grid cells, plus (once there
-    are ideas in the pool) develop/mutate briefs from Opus. Resting ideas get none."""
+    """Write this generation's briefs. Most explore the least-searched grid cells. The rest build on ideas and come from
+    Opus: one follow-up for each idea whose turn it is (develop), and a few that start from a strong idea (mutate)."""
     settings = get_settings(conn)
     grid = gridlib.normalize(settings["grid"])
-    n = max(1, int(settings["briefs_per_gen"]))
-    pool = conn.execute("SELECT * FROM findings WHERE status='elite' ORDER BY score DESC").fetchall()
-    resting = [r for r in pool if r["stalled"] >= int(settings["rest_after"])]
-    active = [r for r in pool if r["stalled"] < int(settings["rest_after"])]
-    k = min(round(n * float(settings["exploit_share"])), BRIEFS_PER_IDEA * len(active), n)
-    set_state("planning", f"generation {generation}: {n} briefs ({k} building on ideas)")
+    n, rest_after = max(1, int(settings["briefs_per_gen"])), int(settings["rest_after"])
+    pool = conn.execute("SELECT * FROM findings WHERE status='elite'").fetchall()
+    building = min(round(n * float(settings["exploit_share"])), n)
+    follow_ups = round(building * DEVELOP_SHARE)
+    queue = follow_up_queue(conn, pool, rest_after)
+    due = queue[:follow_ups]
+    strong = sorted(pool, key=lambda r: (marked(r), r["score"] or 0), reverse=True)[:START_IDEAS]
+    starts = min(building - follow_ups, len(strong))
+    set_state("planning", f"generation {generation}: {n} briefs ({len(due) + starts} building on ideas)")
     assessment = None
     exploit: list[tuple] = []
-    if k:
+    if due or starts:
         prev = conn.execute("SELECT assessment FROM generations WHERE id < ? AND assessment IS NOT NULL"
                             " ORDER BY id DESC LIMIT 1", (generation,)).fetchone()
-        prompt = "\n\n".join([
+        person = personal.about(settings)
+        prompt = "\n\n".join(filter(None, [
             f"## Focus\n{settings['focus']}",
-            f"## Task\nGeneration {generation}. Write {k} develop/mutate briefs, at most {BRIEFS_PER_IDEA} per idea; "
-            f"{n - k} explore briefs are written automatically for untouched grid cells.",
+            person and f"## The person who would run the service\n{person}",
+            personal.opinions(conn),
+            f"## Task\nGeneration {generation}, {dt.date.today():%B %Y}. Write {len(due)} `develop` briefs, one for each idea to follow "
+            f"up, and {starts} `mutate` briefs, each from a different strong idea. {n - len(due) - starts} explore briefs are "
+            "written automatically for untouched grid cells.",
             f"## Your previous assessment\n{prev['assessment'] if prev else '(none)'}",
             "## Grid\n" + "\n".join(f"{key}: {', '.join(grid[key])}" for key in ("industries", "customers", "regions")),
             "## Coverage\n" + coverage_summary(conn),
-            "## Active ideas (best first)\n" + json.dumps(planning_pool(conn, active), ensure_ascii=False),
-            "## Resting ideas (for information; they get no briefs)\n" + ("\n".join(
-                f"- {r['score']:.1f} {json.loads(r['data']).get('title')}" for r in resting[:40]) or "(none)"),
-        ])
+            f"## Ideas to follow up ({len(due)})\n" + json.dumps([planning_entry(conn, r) for r in due], ensure_ascii=False),
+            f"## Strong ideas to start from ({len(strong)})\n" + json.dumps([starting_point(conn, r) for r in strong], ensure_ascii=False),
+        ]))
         reply = call_json(conn, "plan", PLAN_SYSTEM, prompt, "briefs")
         assessment = str(reply.get("assessment") or "")[:2000] or None
-        by_id = {r["id"]: r for r in active}
-        per_idea: Counter = Counter()
-        developed = set()
-        for b in (reply.get("briefs") or [])[:k]:
-            if not isinstance(b, dict) or not str(b.get("brief") or "").strip():
+        by_id = {r["id"]: r for r in [*strong, *due]}
+        written: dict[int, str] = {}
+        mutations: dict[int, tuple] = {}
+        for b in reply.get("briefs") or []:
+            text = str(b.get("brief") or "").strip() if isinstance(b, dict) else ""
+            parents = [p for p in (b.get("parents") or []) if isinstance(p, int) and p in by_id] if text else []
+            if not parents:
                 continue
-            parents = [p for p in (b.get("parents") or []) if isinstance(p, int) and p in by_id]
-            if not parents or per_idea[parents[0]] >= BRIEFS_PER_IDEA:
-                continue  # its worker explores a new cell instead
-            per_idea[parents[0]] += 1
-            kind = b.get("kind") if b.get("kind") in ("develop", "mutate") else "mutate"
-            if kind == "develop":
-                developed.add(parents[0])
-            first = by_id[parents[0]]
-            exploit.append((kind, json.dumps(parents), str(b["brief"]).strip(),
-                            first["industry"], first["customer_type"], first["region"], None))
-        # A rewritten idea the planner passed over gets its round all the same, in place of the last briefs for other ideas.
-        trials = {r["id"] for r in active if on_trial(r)}
-        exploit += [("develop", json.dumps([r["id"]]), FIRST_ROUND_BRIEF, r["industry"], r["customer_type"], r["region"], None)
-                    for r in active if r["id"] in trials - developed]
-        exploit.sort(key=lambda b: not (b[0] == "develop" and json.loads(b[1])[0] in trials))
-        exploit = exploit[:k]
+            if b.get("kind") == "develop":
+                written.setdefault(parents[0], text)
+            elif len(mutations) < starts:
+                mutations.setdefault(parents[0], (json.dumps(parents), text))
+        for r in due:
+            missing = json.loads(r["dossier"] or "{}").get("missing") or "proof that people pay for this, and what is wrong with the options they have"
+            brief = written.get(r["id"]) or (FIRST_ROUND_BRIEF if on_trial(r) else FOLLOW_UP_BRIEF.format(missing=missing.rstrip(".")))
+            exploit.append(("develop", json.dumps([r["id"]]), brief, r["industry"], r["customer_type"], r["region"], None))
+        for idea, (parents, text) in mutations.items():
+            r = by_id[idea]
+            exploit.append(("mutate", parents, text, r["industry"], r["customer_type"], r["region"], None))
     explored = Counter()
     for r in conn.execute("SELECT industry, customer, region, COUNT(*) n FROM briefs WHERE industry IS NOT NULL"
                           " AND status NOT IN ('void', 'failed') GROUP BY industry, customer, region"):
         explored[(r["industry"], r["customer"], r["region"])] = r["n"]
     cells = gridlib.pick_with_home(grid, explored, n - len(exploit), float(settings["home_share"]))
     jobs = [cell for cell in cells if gridlib.jobs_fit(cell[1])][:round(len(cells) * float(settings["jobs_share"]))]
-    explore = [("jobs", "[]", gridlib.jobs_brief(i, c, r, settings["focus"]), i, c, r, "job boards")
+    wanted = " ".join(filter(None, [settings["focus"], personal.in_short(settings)]))
+    explore = [("jobs", "[]", gridlib.jobs_brief(i, c, r, wanted), i, c, r, "job boards")
                if (i, c, r, src) in jobs else
-               ("explore", "[]", gridlib.explore_brief(i, c, r, src, settings["focus"]), i, c, r, src)
+               ("explore", "[]", gridlib.explore_brief(i, c, r, src, wanted), i, c, r, src)
                for i, c, r, src in cells]
     if not assessment:
         assessment = (f"Exploring {len(explore)} untouched grid cells; the idea pool is empty so far." if not pool
-                      else f"{len(exploit)} briefs build on {len(active)} active ideas; {len(explore)} explore new cells.")
+                      else f"{len(exploit)} briefs build on {len(pool)} ideas; {len(explore)} explore new cells.")
     with conn:
         conn.executemany("INSERT INTO briefs (generation, kind, parents, brief, industry, customer, region, source)"
                          " VALUES (?,?,?,?,?,?,?,?)", [(generation, *b) for b in exploit + explore])
         conn.execute("UPDATE generations SET assessment=? WHERE id=?", (assessment, generation))
-    log(f"gen {generation}: planned {len(exploit)} develop/mutate + {len(explore)} explore briefs ({len(jobs)} from job boards); "
-        f"{len(active)} ideas active, {len(resting)} resting")
+    log(f"gen {generation}: planned {len(due)} follow-ups, {len(exploit) - len(due)} starts from strong ideas and {len(explore)} "
+        f"explore briefs ({len(jobs)} from paid work); {len(queue) - len(due)} more ideas wait for a follow-up, "
+        f"{sum(resting(r, rest_after) for r in pool)} rest, {sum(not suits(r) for r in pool)} do not suit the person")
     log(f"  assessment: {assessment}")
 
 
@@ -959,7 +1077,7 @@ def merge_into(conn, row_id: int, idea: int, score: float, reason: str) -> str:
 def apply_judgment(conn, row, result: dict, grid: dict, min_score: float, per_cell: int, rest_after: int,
                    generation: int) -> str:
     """Store a score and grid placement. A finding that repeats an idea joins its dossier; a new idea needs the
-    minimum score and a place in its industry × customer cell. Resting ideas do not take up a place."""
+    minimum score and a place in its industry × customer cell. It can also repeat an idea the person declined."""
     industry = gridlib.match_label(result.get("industry"), grid["industries"])
     customer = gridlib.match_label(result.get("customer"), grid["customers"])
     region = gridlib.match_label(result.get("region"), grid["regions"])
@@ -972,7 +1090,7 @@ def apply_judgment(conn, row, result: dict, grid: dict, min_score: float, per_ce
                   json.dumps([[generation, score]]), row["id"]))
     same = result.get("duplicate_of")
     if isinstance(same, int) and same != row["id"] and conn.execute(
-            "SELECT 1 FROM findings WHERE id=? AND status='elite'", (same,)).fetchone():
+            "SELECT 1 FROM findings WHERE id=? AND status IN ('elite', 'declined')", (same,)).fetchone():
         return merge_into(conn, row["id"], same, score, reason)
     if score < min_score:
         conn.execute("UPDATE findings SET status='dropped' WHERE id=?", (row["id"],))
@@ -983,15 +1101,19 @@ def apply_judgment(conn, row, result: dict, grid: dict, min_score: float, per_ce
 
 
 def take_place(conn, idea: int, per_cell: int, rest_after: int) -> bool:
-    """Let an idea compete for a place in its cell: in a full cell the weakest idea goes, which may be this one.
-    Resting ideas and rewritten ideas that have not had their round of research do not take up a place."""
+    """Let an idea compete for a place in its cell: in a full cell the weakest idea goes, which may be this one. Some
+    ideas take up no place and are safe: resting ones, rewritten ones still waiting for their round of research, those
+    the person marked, and those that do not suit the person."""
     row = conn.execute("SELECT * FROM findings WHERE id=?", (idea,)).fetchone()
-    rivals = [r for r in conn.execute(
-        "SELECT * FROM findings WHERE status='elite' AND id != ? AND industry=? AND customer_type=? AND stalled < ?"
-        " ORDER BY score, id DESC", (idea, row["industry"], row["customer_type"], rest_after)) if not on_trial(r)]
+    if marked(row) or not suits(row):
+        return True
+    rivals = sorted((r for r in conn.execute(
+        "SELECT * FROM findings WHERE status='elite' AND id != ? AND industry=? AND customer_type=?",
+        (idea, row["industry"], row["customer_type"])) if suits(r) and not (marked(r) or resting(r, rest_after) or on_trial(r))),
+        key=lambda r: (rank(r), -r["id"]))
     if len(rivals) < per_cell:
         return True
-    if row["score"] <= rivals[0]["score"]:
+    if rank(row) <= rank(rivals[0]):
         conn.execute("UPDATE findings SET status='dropped', reason=COALESCE(reason, '') || ? WHERE id=?",
                      (f" (cell full: {len(rivals)} better ideas)", idea))
         return False
@@ -1018,7 +1140,7 @@ def settle_trials(conn, generation: int, per_cell: int, rest_after: int) -> None
         " AND json_extract(b.parents, '$[0]')=f.id) ORDER BY score DESC, id", (generation, generation)).fetchall()
     for row in ended:
         status = conn.execute("SELECT status FROM findings WHERE id=?", (row["id"],)).fetchone()[0]
-        if status == "elite" and row["stalled"] < rest_after:
+        if status == "elite" and not resting(row, rest_after):
             take_place(conn, row["id"], per_cell, rest_after)
     lost = [r for r in ended if conn.execute("SELECT status FROM findings WHERE id=?", (r["id"],)).fetchone()[0]
             in ("dropped", "superseded")]
@@ -1034,7 +1156,7 @@ def settle_reshaped(conn, new_id: int, outcome: str) -> None:
     new = conn.execute("SELECT * FROM findings WHERE id=?", (new_id,)).fetchone()
     for old in json.loads(new["parents"] or "[]"):
         if outcome == "elite":
-            conn.execute("UPDATE findings SET status='reshaped' WHERE id=? AND status='elite' AND score <= ?",
+            conn.execute("UPDATE findings SET status='reshaped' WHERE id=? AND status='elite' AND vote IS NULL AND score <= ?",
                          (old, new["score"] + RESHAPE_TOLERANCE))
 
 
@@ -1043,6 +1165,19 @@ def clean_score(value) -> float:
         return min(10.0, max(0.0, float(value or 0)))
     except (TypeError, ValueError):
         return 0.0
+
+
+def rate_new(conn, settings: dict, batch, results: dict, min_score: float) -> dict[int, tuple]:
+    """How well the findings that are about to enter the pool suit the person, before they compete for a place."""
+    entering = [r for r in batch if clean_score((results.get(r["id"]) or {}).get("score")) >= min_score
+                and not results[r["id"]].get("duplicate_of")]
+    try:
+        return personal.rate(conn, settings, [personal.entry(r, results[r["id"]].get("region")) for r in entering])
+    except (UsageLimit, ClaudeAuthError):
+        raise
+    except ClaudeError as e:
+        log(f"  the new ideas could not be compared with the profile now, that follows later: {e}")
+        return {}
 
 
 def judge_generation(conn, generation: int) -> None:
@@ -1062,10 +1197,11 @@ def judge_generation(conn, generation: int) -> None:
         set_state("judging", f"generation {generation}: {left} findings left")
         # A rewritten idea must not be taken for a repeat of the version it replaces.
         originals = {p for r in batch if is_reshaped(r) for p in json.loads(r["parents"] or "[]")}
-        pool = [r for r in conn.execute("SELECT * FROM findings WHERE status='elite' ORDER BY score DESC").fetchall()
+        pool = [r for r in conn.execute("SELECT * FROM findings WHERE status IN ('elite', 'declined') ORDER BY score DESC").fetchall()
                 if r["id"] not in originals]
         prompt = "\n\n".join([
             f"## Focus\n{settings['focus']}",
+            f"## Today\n{dt.date.today().isoformat()}",
             "## Grid labels\n" + "\n".join(f"{key}: " + " | ".join(grid[key]) for key in ("industries", "customers", "regions")),
             "## Idea pool (for calibration and duplicates)\n" + (json.dumps(
                 [{"id": r["id"], "score": r["score"], "title": json.loads(r["data"]).get("title"),
@@ -1078,6 +1214,7 @@ def judge_generation(conn, generation: int) -> None:
         reply = call_json(conn, "judge", JUDGE_SYSTEM, prompt, "results")
         results = {r.get("id"): r for r in reply["results"] if isinstance(r, dict)}
         rows = {r["id"]: r for r in batch}
+        fits = rate_new(conn, settings, batch, results, min_score)
         repeated: dict[int, int] = {}  # a finding that merged into another of the same batch
         with conn:
             # Best first, so that of two equal ideas in one batch the stronger enters and the other joins it.
@@ -1093,14 +1230,16 @@ def judge_generation(conn, generation: int) -> None:
                     result = {**result, "duplicate_of": None}
                 if row["id"] in repeated:
                     result = {**result, "duplicate_of": repeated[row["id"]]}
+                if row["id"] in fits:
+                    personal.store(conn, settings, row["id"], *fits[row["id"]])
                 outcome = apply_judgment(conn, row, result, grid, min_score, per_cell, int(settings["rest_after"]), generation)
                 if row["brief_id"] is None and row["status"] == "new":
                     settle_reshaped(conn, row["id"], outcome)
                 if outcome == "elite" and same in rows:
                     repeated[same] = row["id"]
                 outcomes[outcome] += 1
-        overflow = conn.execute("SELECT id FROM findings WHERE status='elite' ORDER BY score DESC, id DESC LIMIT -1 OFFSET ?",
-                                (ELITE_MAX,)).fetchall()
+        overflow = sorted(conn.execute("SELECT * FROM findings WHERE status='elite'").fetchall(),
+                          key=lambda r: (marked(r), suits(r), rank(r)), reverse=True)[ELITE_MAX:]
         with conn:
             for r in overflow:
                 conn.execute("UPDATE findings SET status='dropped', reason=reason || ' (pool full)' WHERE id=?", (r["id"],))
@@ -1118,30 +1257,40 @@ def collect_evidence(conn) -> None:
     merged = dict(conn.execute("SELECT id, merged_into FROM findings WHERE merged_into IS NOT NULL").fetchall())
 
     def quotes(row):
-        return [(e["url"], e["quote"]) for e in json.loads(row["verification"] or "[]") if e["status"] == "verified"]
+        return [(e["url"], e["quote"], e.get("year")) for e in json.loads(row["verification"] or "[]") if e["status"] == "verified"]
 
     with conn:
         for idea in ideas.values():
-            conn.executemany("INSERT OR IGNORE INTO evidence (idea, source_finding, generation, url, quote, verdict)"
-                             " VALUES (?,?,?,?,?,'need')",
-                             [(idea["id"], idea["id"], idea["generation"], u, q) for u, q in quotes(idea)])
+            conn.executemany("INSERT OR IGNORE INTO evidence (idea, source_finding, generation, url, quote, year, verdict)"
+                             " VALUES (?,?,?,?,?,?,'need')",
+                             [(idea["id"], idea["id"], idea["generation"], *quote) for quote in quotes(idea)])
         # best sources first, so that a cut in weigh_queue keeps the most promising quotes
         for row in conn.execute("SELECT * FROM findings WHERE status NOT IN ('new', 'requeue') AND quotes_verified > 0"
                                 " AND (parents != '[]' OR merged_into IS NOT NULL) ORDER BY score DESC, id").fetchall():
             built_on = {merged.get(p, p) for p in json.loads(row["parents"] or "[]")}
             targets = ({row["merged_into"]} | built_on) & ideas.keys() - {row["id"]}
             for idea in targets:
-                conn.executemany("INSERT OR IGNORE INTO evidence (idea, source_finding, brief_id, generation, url, quote)"
-                                 " VALUES (?,?,?,?,?,?)",
-                                 [(idea, row["id"], row["brief_id"], row["generation"], u, q) for u, q in quotes(row)])
+                conn.executemany("INSERT OR IGNORE INTO evidence (idea, source_finding, brief_id, generation, url, quote, year)"
+                                 " VALUES (?,?,?,?,?,?,?)",
+                                 [(idea, row["id"], row["brief_id"], row["generation"], *quote) for quote in quotes(row)])
 
 
-def weigh_queue(conn) -> dict[int, list[sqlite3.Row]]:
-    """New quotes per idea, a quote from each page before second quotes; anything beyond the cap is skipped."""
+def weigh_queue(conn, worked: set[int]) -> dict[int, list[sqlite3.Row]]:
+    """The ideas to score again, each with its new quotes: those that had a follow-up, weaker ones that gathered a few
+    quotes along the way, and some whose quotes turned out to be old. Quotes for the other ideas wait: one or two never
+    changed a score, and for a strong idea stray quotes never did at all. A quote from each page goes before second
+    quotes; anything beyond the cap is skipped."""
+    new: dict[int, list] = {}
+    for r in conn.execute("SELECT * FROM evidence WHERE verdict='new' ORDER BY id").fetchall():
+        new.setdefault(r["idea"], []).append(r)
     by_idea: dict[int, list] = {}
-    for r in conn.execute("SELECT e.* FROM evidence e JOIN findings f ON f.id=e.idea WHERE e.verdict='new' AND f.status='elite'"
-                          " ORDER BY f.score DESC, e.id").fetchall():
-        by_idea.setdefault(r["idea"], []).append(r)
+    rechecks = RECHECKS
+    for r in conn.execute("SELECT id, score, recheck FROM findings WHERE status='elite' ORDER BY score DESC").fetchall():
+        quotes = new.get(r["id"], [])
+        recheck = r["recheck"] and rechecks > 0
+        if recheck or quotes and (r["id"] in worked or r["score"] < LEADER and len(quotes) >= STRAY_QUOTES):
+            by_idea[r["id"]] = quotes
+            rechecks -= recheck
     with conn:
         for idea, rows in by_idea.items():
             nth: Counter = Counter()
@@ -1162,7 +1311,7 @@ def review_dossiers(conn, generation: int) -> None:
     collect_evidence(conn)
     worked = {p for r in conn.execute("SELECT parents FROM briefs WHERE generation=? AND kind='develop' AND status='done'",
                                       (generation,)) for p in json.loads(r["parents"] or "[]")[:1]}
-    queue = weigh_queue(conn)
+    queue = weigh_queue(conn, worked)
     outcomes: Counter = Counter()
     failed: Counter = Counter()
     while queue:
@@ -1174,7 +1323,8 @@ def review_dossiers(conn, generation: int) -> None:
             quotes += len(new)
         set_state("reviewing dossiers", f"generation {generation}: {len(queue)} ideas left")
         rows = {i: conn.execute("SELECT * FROM findings WHERE id=?", (i,)).fetchone() for i in batch}
-        prompt = "\n\n".join([f"## Focus\n{settings['focus']}", f"## Ideas to review ({len(batch)})\n" + json.dumps(
+        prompt = "\n\n".join([f"## Focus\n{settings['focus']}", f"## Today\n{dt.date.today().isoformat()}",
+                              f"## Ideas to review ({len(batch)})\n" + json.dumps(
             [review_entry(conn, rows[i], queue[i]) for i in batch], ensure_ascii=False, indent=1)])
         reply = call_json(conn, "dossier", DOSSIER_SYSTEM, prompt, "results")
         results = {r.get("id"): r for r in reply["results"] if isinstance(r, dict) and r.get("score") is not None}
@@ -1188,16 +1338,16 @@ def review_dossiers(conn, generation: int) -> None:
                     if failed[idea] < 2:
                         continue
                     conn.executemany("UPDATE evidence SET verdict='skipped' WHERE id=?", [(r["id"],) for r in queue[idea]])
+                    conn.execute("UPDATE findings SET recheck=0 WHERE id=?", (idea,))
                 del queue[idea]
     with conn:  # follow-ups that brought no usable evidence at all are a round without improvement too
         for idea in worked:
             conn.execute("UPDATE findings SET stalled=stalled+1, reviewed_gen=? WHERE id=? AND status='elite'"
                          " AND COALESCE(reviewed_gen, 0) < ?", (generation, idea, generation))
         settle_trials(conn, generation, max(1, int(settings["ideas_per_cell"])), int(settings["rest_after"]))
-    resting = conn.execute("SELECT COUNT(*) FROM findings WHERE status='elite' AND stalled >= ?",
-                           (int(settings["rest_after"]),)).fetchone()[0]
+    at_rest = sum(resting(r, int(settings["rest_after"])) for r in conn.execute("SELECT * FROM findings WHERE status='elite'"))
     log(f"gen {generation}: reviewed {sum(outcomes.values())} dossiers: {outcomes['up']} up, {outcomes['same']} unchanged, "
-        f"{outcomes['down']} down, {outcomes['dropped']} dropped; {resting} ideas resting")
+        f"{outcomes['down']} down, {outcomes['dropped']} dropped; {at_rest} ideas rest")
 
 
 def review_entry(conn, row: sqlite3.Row, new: list[sqlite3.Row]) -> dict:
@@ -1205,10 +1355,10 @@ def review_entry(conn, row: sqlite3.Row, new: list[sqlite3.Row]) -> dict:
     out = {"id": row["id"], "score": row["score"], **{k: d.get(k) for k in (
         "title", "customer", "pain", "current_workaround", "willingness_to_pay", "service_idea")}}
     out.update({k: v for k, v in notes.items() if v})
-    out["filed_evidence"] = [{"id": r["id"], "as": r["verdict"], "url": r["url"], "quote": r["quote"][:400]}
-                             for r in dossier_rows(conn, row["id"])[-60:]]
-    out["new_evidence"] = [{"id": r["id"], "url": r["url"], "quote": r["quote"][:400],
-                            **({"offered_as": r["shows"]} if r["shows"] else {})} for r in new]
+    def quoted(r):
+        return {"url": r["url"], **({"year": r["year"]} if r["year"] else {}), "quote": r["quote"][:400]}
+    out["filed_evidence"] = [{"id": r["id"], "as": r["verdict"], **quoted(r)} for r in dossier_rows(conn, row["id"])[-60:]]
+    out["new_evidence"] = [{"id": r["id"], **quoted(r), **({"offered_as": r["shows"]} if r["shows"] else {})} for r in new]
     return out
 
 
@@ -1222,7 +1372,7 @@ def apply_review(conn, row, result: dict, new_ids: list[int], generation: int, w
                 filed.add(i)
     conn.executemany("UPDATE evidence SET verdict='no' WHERE id=?", [(i,) for i in new_ids if i not in filed])
     score, before = clean_score(result["score"]), row["score"] or 0.0
-    peak = row["peak"] if row["peak"] is not None else before
+    peak = score if row["recheck"] else row["peak"] if row["peak"] is not None else before  # recheck: a new start for its best score
     better = score >= peak + IMPROVEMENT
     # An idea's first review only sets its baseline when it dates from before dossiers (no history yet).
     stalled = 0 if better or not row["history"] else row["stalled"] + (1 if worked else 0)
@@ -1230,11 +1380,12 @@ def apply_review(conn, row, result: dict, new_ids: list[int], generation: int, w
     history = [h for h in history if h[0] != generation or h == history[0]] + [[generation, score]]
     notes = {"missing": result.get("missing"), "payment": result.get("payment_note"), "competitors": result.get("competitors")}
     notes = {k: str(v or "")[:500] for k, v in notes.items()}
-    conn.execute("UPDATE findings SET score=?, reason=?, dossier=?, peak=?, stalled=?, history=?,"
-                 " reviewed_gen=CASE WHEN ? THEN ? ELSE reviewed_gen END, status=? WHERE id=?",
+    stays = score >= min_score or marked(row)
+    conn.execute("UPDATE findings SET score=?, reason=?, dossier=?, peak=?, stalled=?, history=?, recheck=0,"
+                 " reviewed_gen=CASE WHEN ? THEN ? ELSE reviewed_gen END, status=? WHERE id=? AND status='elite'",
                  (score, str(result.get("reason") or "")[:500], json.dumps(notes, ensure_ascii=False), max(peak, score),
-                  stalled, json.dumps(history), worked, generation, "elite" if score >= min_score else "dropped", row["id"]))
-    if score < min_score:
+                  stalled, json.dumps(history), worked, generation, "elite" if stays else "dropped", row["id"]))
+    if not stays:
         return "dropped"
     if is_reshaped(row):
         settle_reshaped(conn, row["id"], "elite")  # follow-up may have made it stronger than the version it came from
@@ -1242,36 +1393,34 @@ def apply_review(conn, row, result: dict, new_ids: list[int], generation: int, w
 
 
 def reshape_ideas(conn, generation: int) -> int:
-    """Ideas that just came to rest: Opus rewrites each around the gap its evidence shows, retires it, or keeps it.
-    Returns the number of rewritten ideas, which still need judging."""
+    """Weak ideas that came to rest, a few per generation: Opus rewrites each around the gap its evidence shows, retires
+    it, or keeps it. Returns the number of rewritten ideas, which still need judging."""
     settings = get_settings(conn)
-    where = "status='elite' AND stalled >= ? AND reshape IS NULL"
-    args = (int(settings["rest_after"]),)
+    batch = [r for r in conn.execute("SELECT * FROM findings WHERE status='elite' AND reshape IS NULL AND score < ? ORDER BY score DESC",
+                                     (RESHAPE_BELOW,)).fetchall()
+             if resting(r, int(settings["rest_after"])) and suits(r) and not marked(r)][:RESHAPE_BATCH]
+    if not batch:
+        return 0
+    set_state("reshaping ideas", f"generation {generation}: {len(batch)} ideas that stopped improving")
+    entries = [{k: v for k, v in review_entry(conn, r, []).items() if k != "new_evidence"} | {"reason": r["reason"]} for r in batch]
+    prompt = (f"## Focus\n{settings['focus']}\n\n## Today\n{dt.date.today().isoformat()}\n\n## Ideas ({len(batch)})\n"
+              + json.dumps(entries, ensure_ascii=False, indent=1))
+    reply = call_json(conn, "reshape", RESHAPE_SYSTEM, prompt, "results")
+    results = {r.get("id"): r for r in reply["results"] if isinstance(r, dict)}
     outcomes: Counter = Counter()
-    tried: Counter = Counter()
-    while True:
-        batch = [r for r in conn.execute(f"SELECT * FROM findings WHERE {where} ORDER BY score DESC", args) if tried[r["id"]] < 2][:RESHAPE_BATCH]
-        if not batch:
-            break
-        set_state("reshaping ideas", f"generation {generation}: {len(batch)} ideas that stopped improving")
-        entries = [{k: v for k, v in review_entry(conn, r, []).items() if k != "new_evidence"} | {"reason": r["reason"]} for r in batch]
-        prompt = f"## Focus\n{settings['focus']}\n\n## Ideas ({len(batch)})\n" + json.dumps(entries, ensure_ascii=False, indent=1)
-        reply = call_json(conn, "reshape", RESHAPE_SYSTEM, prompt, "results")
-        results = {r.get("id"): r for r in reply["results"] if isinstance(r, dict)}
-        with conn:
-            for row in batch:
-                tried[row["id"]] += 1
-                if row["id"] in results:
-                    outcomes[apply_reshape(conn, row, results[row["id"]], generation)] += 1
-    if outcomes:
-        log(f"gen {generation}: {outcomes['rewritten']} stalled ideas rewritten, {outcomes['retired']} retired, {outcomes['kept']} kept")
+    with conn:
+        for row in batch:  # an idea missing from the reply gets another turn in the next generation
+            if row["id"] in results:
+                outcomes[apply_reshape(conn, row, results[row["id"]], generation)] += 1
+    log(f"gen {generation}: {outcomes['rewritten']} stalled ideas rewritten, {outcomes['retired']} retired, {outcomes['kept']} kept")
     return outcomes["rewritten"]
 
 
 def apply_reshape(conn, row, result: dict, generation: int) -> str:
     action, why = result.get("action"), str(result.get("reason") or "")[:500]
     if action == "retire":
-        conn.execute("UPDATE findings SET status='retired', reshape='retired', reason=? WHERE id=?", (why, row["id"]))
+        conn.execute("UPDATE findings SET status='retired', reshape='retired', reason=? WHERE id=? AND status='elite' AND vote IS NULL",
+                     (why, row["id"]))  # the person may have voted in the meantime
         return "retired"
     evidence = {r["id"]: r for r in dossier_rows(conn, row["id"])}
     carried, seen = [], set()
@@ -1286,14 +1435,15 @@ def apply_reshape(conn, row, result: dict, generation: int) -> str:
     if action != "rewrite" or not fields["title"] or not fields["service_idea"] or len(pages) < 2:
         conn.execute("UPDATE findings SET reshape='kept' WHERE id=?", (row["id"],))
         return "kept"
-    quotes = [{"url": e["url"], "quote": e["quote"], "status": "verified", "as": verdict} for verdict, e in carried]
+    quotes = [{"url": e["url"], "quote": e["quote"], "status": "verified", "as": verdict,
+               **({} if e["year"] is None else {"year": e["year"]})} for verdict, e in carried]
     new_id = conn.execute(
         "INSERT INTO findings (generation, parents, data, quotes_total, quotes_verified, verification, created_at)"
         " VALUES (?,?,?,?,?,?,?)", (generation, json.dumps([row["id"]]), json.dumps(fields, ensure_ascii=False),
                                     len(quotes), len(quotes), json.dumps(quotes, ensure_ascii=False), now_iso())).lastrowid
-    conn.executemany("INSERT OR IGNORE INTO evidence (idea, source_finding, brief_id, generation, url, quote, shows, verdict)"
-                     " VALUES (?,?,?,?,?,?,?,?)", [(new_id, e["source_finding"], e["brief_id"], e["generation"], e["url"],
-                                                    e["quote"], e["shows"], verdict) for verdict, e in carried])
+    conn.executemany("INSERT OR IGNORE INTO evidence (idea, source_finding, brief_id, generation, url, quote, shows, year, verdict)"
+                     " VALUES (?,?,?,?,?,?,?,?,?)", [(new_id, e["source_finding"], e["brief_id"], e["generation"], e["url"],
+                                                      e["quote"], e["shows"], e["year"], verdict) for verdict, e in carried])
     conn.execute("UPDATE findings SET reshape=? WHERE id=?", (str(new_id), row["id"]))
     return "rewritten"
 
@@ -1348,15 +1498,20 @@ def run_generation(conn) -> None:
     review_dossiers(conn, gen)
     if reshape_ideas(conn, gen):
         judge_generation(conn, gen)
-    top = [r["score"] for r in conn.execute("SELECT score FROM findings WHERE status='elite' ORDER BY score DESC LIMIT 10")]
+    pool = conn.execute("SELECT * FROM findings WHERE status='elite'").fetchall()
+    top = sorted((r["score"] for r in pool), reverse=True)[:10]
+    yours = sorted((rank(r) for r in pool if suits(r)), reverse=True)[:10] if any(r["fit"] is not None for r in pool) else []
     with conn:
-        conn.execute("UPDATE generations SET finished_at=?, top_score=?, top10=? WHERE id=?",
-                     (now_iso(), top[0] if top else None, sum(top) / len(top) if top else None, gen))
+        conn.execute("UPDATE generations SET finished_at=?, top_score=?, top10=?, top10_you=? WHERE id=?",
+                     (now_iso(), top[0] if top else None, sum(top) / len(top) if top else None,
+                      sum(yours) / len(yours) if yours else None, gen))
     write_digest(conn)
+    personal.ASK.set()  # ideas that are new in the pool may need a rating
 
 
 def write_digest(conn) -> None:
-    elites = conn.execute("SELECT * FROM findings WHERE status='elite' ORDER BY score DESC").fetchall()
+    elites = sorted(conn.execute("SELECT * FROM findings WHERE status='elite'").fetchall(),
+                    key=lambda r: (marked(r), suits(r), rank(r)), reverse=True)
     gen = conn.execute("SELECT * FROM generations ORDER BY id DESC LIMIT 1").fetchone()
     last_assessment = conn.execute("SELECT id, assessment FROM generations WHERE assessment IS NOT NULL"
                                    " ORDER BY id DESC LIMIT 1").fetchone()
@@ -1373,24 +1528,30 @@ def write_digest(conn) -> None:
             if d.get(key):
                 lines.append(f"- **{label}:** {d[key]}")
         lines.append(f"- **Judge:** {r['reason']}")
+        if r["fit"] is not None:
+            lines.append(f"- **Suits you:** {r['fit']:.1f}: {r['fit_reason']}")
+        if marked(r):
+            lines.append("- **You marked this idea as interesting**" + (f": {r['vote_note']}" if r["vote_note"] else ""))
         for label, key in (("Payment", "payment"), ("Competitors", "competitors"), ("Still missing", "missing")):
             if json.loads(r["dossier"] or "{}").get(key):
                 lines.append(f"- **{label}:** {json.loads(r['dossier'])[key]}")
-        filed = [(e["verdict"], e["quote"], e["url"]) for e in dossier_rows(conn, r["id"])] or [
-            ("need", e["quote"], e["url"]) for e in json.loads(r["verification"] or "[]") if e["status"] == "verified"]
-        english = translations(conn, [quote for _, quote, _ in filed])
-        for kind, quote, link in filed:
-            lines.append(f"  - {kind}: “{quote}” — {link}")
+        filed = [(e["verdict"], e["quote"], e["url"], e["year"]) for e in dossier_rows(conn, r["id"])] or [
+            ("need", e["quote"], e["url"], e.get("year")) for e in json.loads(r["verification"] or "[]") if e["status"] == "verified"]
+        english = translations(conn, [quote for _, quote, _, _ in filed])
+        for kind, quote, link, year in filed:
+            lines.append(f"  - {kind}{f' ({year})' if year else ''}: “{quote}” — {link}")
             if english.get(quote):
                 lines.append(f"    - in English: “{english[quote]}”")
         lines.append("")
     (DATA / "digest.md").write_text("\n".join(lines))
 
 
-def wait(seconds: float) -> None:
-    """Sleep, but wake early when the admin page asks (settings changed, run now, new login)."""
-    if WAKE.wait(max(0.0, seconds)):
+def wait(seconds: float) -> bool:
+    """Sleep, but wake early when the admin page asks (settings changed, run now, new login). Was that the case?"""
+    woken = WAKE.wait(max(0.0, seconds))
+    if woken:
         WAKE.clear()
+    return woken
 
 
 def check_claude(conn) -> dict:
@@ -1407,9 +1568,24 @@ def check_claude(conn) -> dict:
     return result
 
 
-def rest_seconds(conn) -> float:
-    """The rest between two generations."""
-    return float(get_settings(conn)["interval_min"]) * 60 * (BACKUP_REST if SERVICE["problem"] else 1)
+def pause_length(conn) -> tuple[float, str]:
+    """How long to rest after a generation, in seconds, and why if that is longer than the setting."""
+    usual = float(get_settings(conn)["interval_min"]) * 60
+    if SERVICE["problem"]:
+        return usual * BACKUP_REST, "longer than usual to save your plan's limits while Keenable does not answer"
+    last = conn.execute("SELECT started_at, finished_at FROM generations WHERE finished_at IS NOT NULL ORDER BY id DESC LIMIT 1").fetchone()
+    if not last:
+        return usual, ""
+    start, end = (dt.datetime.fromisoformat(last[key]).timestamp() for key in ("started_at", "finished_at"))
+    used, why = count_searches(start, end), ""
+    if used["claude"]:  # an outage halfway: rest longer in proportion to the searches it hit
+        usual *= 1 + (BACKUP_REST - 1) * used["claude"] / used.total()
+        why = "longer than usual because some workers had to use Claude's own search"
+    if (DATA / SEARCH_KEY).exists() and SEARCHES_A_DAY:
+        paced = used["keenable"] / SEARCHES_A_DAY * 86400 - (end - start)
+        if paced > usual:
+            return paced, "long enough to stay within Keenable's free searches"
+    return usual, why
 
 
 def rest_left(conn) -> float:
@@ -1417,25 +1593,49 @@ def rest_left(conn) -> float:
     last = conn.execute("SELECT finished_at FROM generations ORDER BY id DESC LIMIT 1").fetchone()
     if not last or not last["finished_at"]:
         return 0.0
-    due = dt.datetime.fromisoformat(last["finished_at"]) + dt.timedelta(seconds=rest_seconds(conn))
+    due = dt.datetime.fromisoformat(last["finished_at"]) + dt.timedelta(seconds=pause_length(conn)[0])
     return max(0.0, (due - dt.datetime.now(dt.timezone.utc)).total_seconds())
 
 
-def rest(conn, seconds: float, why: str = "") -> None:
-    """The pause between two generations. Texts that are not in English yet are translated in the meantime."""
-    ends, until = time.monotonic() + seconds, dt.datetime.now().astimezone() + dt.timedelta(seconds=seconds)
+def rest(conn) -> None:
+    """The pause between two generations. In the meantime earlier quotes get their year, and texts that are not in English
+    a translation. While the search service is down it is asked again every ten minutes; once it answers, the pause is no
+    longer stretched."""
+    if SERVICE["problem"]:
+        search_problem(recheck=True)
+    left = rest_left(conn)
+    ends = time.monotonic() + left
+
+    def resting_until(seconds: float, doing: str = "") -> None:
+        why = pause_length(conn)[1]
+        set_state("resting", "between generations" + (f", {why}" if why else "") + (f"; {doing} meanwhile" if doing else ""),
+                  until=dt.datetime.now().astimezone() + dt.timedelta(seconds=seconds))
+
+    def stop() -> bool:
+        return WAKE.is_set() or time.monotonic() > ends
+
     try:
-        groups = untranslated(conn)
+        resting_until(left, "looking up when earlier quotes were written")
+        dated = date_quotes(conn, stop)
+        if dated:
+            log(f"looked up when {dated} earlier quotes were written")
+        groups = untranslated(conn) if not stop() else []
         if groups:
             n = sum(map(len, groups))
-            set_state("resting", f"between generations{why}; translating {n} earlier texts meanwhile", until=until)
-            done = into_english(conn, groups, stop=lambda: WAKE.is_set() or time.monotonic() > ends)
-            log(f"{done} of {n} earlier texts checked for English or translated")
+            resting_until(ends - time.monotonic(), f"translating {n} earlier texts")
+            log(f"{into_english(conn, groups, stop)} of {n} earlier texts checked for English or translated")
+        if dated or groups:
             write_digest(conn)
     except (UsageLimit, ClaudeError) as e:
         log(f"translating stopped, it goes on after the next generation: {e}")
-    set_state("resting", f"between generations{why}", until=until)
-    wait(ends - time.monotonic())
+    except Exception:  # noqa: BLE001 - a chore that fails must not stop the evolution
+        log("a chore during the rest failed:\n" + traceback.format_exc())
+    while (left := rest_left(conn)) > 0:
+        resting_until(left)
+        if wait(min(left, SEARCH_RECHECK_SECONDS) if SERVICE["problem"] else left):
+            return
+        if SERVICE["problem"]:
+            search_problem(recheck=True)
 
 
 def loop(once: bool = False) -> None:
@@ -1444,9 +1644,8 @@ def loop(once: bool = False) -> None:
     second_chances(conn)
     log(f"evolver loop starting: workers={WORKER_MODEL}, steer={STEER_MODEL}, search service "
         + ("with a key" if (DATA / SEARCH_KEY).exists() else "without a key"))
-    left = 0.0 if once else rest_left(conn)
-    if left and claude_auth.load_token(DATA) and not get_settings(conn)["paused"]:
-        rest(conn, left)
+    if not once and rest_left(conn) and claude_auth.load_token(DATA) and not get_settings(conn)["paused"]:
+        rest(conn)
     while True:
         settings = get_settings(conn)
         if settings["paused"] and not once:
@@ -1484,13 +1683,13 @@ def loop(once: bool = False) -> None:
             continue
         if once:
             return
-        rest(conn, rest_seconds(conn), ", longer than usual to save your plan's limits while Keenable does not answer"
-             if SERVICE["problem"] else "")
+        rest(conn)
 
 
 def cmd_serve() -> None:
     import web
     threading.Thread(target=loop, name="evolution-loop", daemon=True).start()
+    threading.Thread(target=personal.desk, name="desk", daemon=True).start()
     web.serve()
 
 

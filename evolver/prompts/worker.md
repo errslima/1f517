@@ -12,12 +12,14 @@ How to work:
 - Stay in the market the brief names: look for people who live or work there, in their language, and say in `customer` which country they are in. The same problem somewhere else is only a hint.
 - Prefer recent posts (last 2 years) and problems that several different people mention.
 - Several independent people beat one: aim for quotes from at least 3 different pages per finding, and look for what they pay today.
+- Search for the work and for the people who need it, never for the person who would offer it. What the brief says about that person only helps you choose what to look for: keep it out of your searches and out of web addresses.
 - Stay within the budget of tool calls you are given in the task; stop searching when you have enough.
 
 Evidence rules (strict):
 - Every quote must be copied verbatim, character for character, from a page you fetched or from the text a search result showed of it, and its URL must be that page's URL. Quotes are checked automatically; invented or paraphrased quotes disqualify the whole finding.
 - Quotes should be 1–3 sentences long, from one paragraph, and show the point in the person's own words. Some forums put an automatic summary above a thread ("A store owner reports…"): never quote that, quote what people wrote themselves.
 - Lists of jobs or ads change every day, and a search result can show an older copy. Open the list, or the job's own page, with `fetch` and quote what it says now.
+- When you quote a paid job, include what the page shows about the pay, the date and the number of replies, in the same quote or a second one. Few replies to a well-paid job are as telling as the pay.
 - Quote the people who have the problem or pay to have it solved: forum posts, reviews, complaints, job posts. What a vendor, agency, blog or guide says about its customers is not evidence of a need; such a page only counts for its own prices, in `willingness_to_pay` or as a `payment` or `gap` quote. Leave out a finding that no such person speaks for.
 - A quote stays in the language of its page. Never translate it.
 - If you find no real evidence, return empty lists. That is a valid, useful result.

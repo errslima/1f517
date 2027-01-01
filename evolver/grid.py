@@ -146,15 +146,24 @@ def pick_cells(grid: dict, explored: Counter, n: int, rng: random.Random | None 
     return picks
 
 
-# Job boards whose listings can be read without logging in, by the language of the region.
+# Job boards that can be read without logging in, by the language of the region. Boards that don't allow programs are left
+# out (webtools._OFF_LIMITS), which are all the Dutch ones and Freelancer.com.
 JOB_BOARDS = {
-    "english": ["https://www.freelancer.com/jobs/<skill>/ (e.g. data-entry, excel, bookkeeping)",
-                "site:peopleperhour.com/freelance-jobs"],
-    "dutch": ["https://www.hoofdkraan.nl/opdrachten", "https://www.freelance.nl/opdrachten", "site:freelancer.nl/opdrachten"],
-    "german": ["https://www.freelancer.de/jobs/<skill>/ (e.g. excel, data-entry)", "https://www.freelancermap.de"],
-    "spanish": ["https://www.freelancer.es/jobs/<skill>/ (e.g. excel, data-entry)", "site:workana.com/job"],
+    "english": ["site:peopleperhour.com/freelance-jobs"],
+    "german": ["https://www.freelancermap.de"],
+    "spanish": ["site:workana.com/job"],
     "portuguese": ["https://www.99freelas.com.br/projects?q=<keywords>", "site:workana.com/job"],
-    "french": ["https://www.codeur.com/projects", "site:codeur.com/projects", "https://www.404works.com/fr/projects"],
+    "french": ["https://www.codeur.com/projects", "site:codeur.com/projects"],
+}
+# Searches that find paid work elsewhere: a small vacancy, someone asking who can do it, and what people charge for it.
+PAID_WORK = {
+    "english": ("<task> part-time vacancy 8 hours a week", "looking for someone to do <task>", "<task> outsourcing price per hour"),
+    "dutch": ("vacature <task> 4 tot 12 uur per week", "iemand gezocht voor <task>", "<task> uitbesteden kosten per uur"),
+    "german": ("<task> Minijob Stellenanzeige", "suche jemanden für <task>", "<task> auslagern Kosten pro Stunde"),
+    "spanish": ("oferta de empleo <task> por horas", "busco a alguien para <task>", "externalizar <task> precio por hora"),
+    "portuguese": ("vaga part-time <task>", "procuro alguém para <task>", "<task> outsourcing preço por hora"),
+    "french": ("offre d'emploi <task> temps partiel", "cherche quelqu'un pour <task>", "externaliser <task> tarif horaire"),
+    "italian": ("offerta di lavoro <task> part-time", "cerco qualcuno per <task>", "esternalizzare <task> costo orario"),
 }
 # Where people talk, for languages in which workers don't find the good places by themselves.
 FORUMS = {
@@ -177,7 +186,7 @@ def pick_with_home(grid: dict, explored: Counter, n: int, home_share: float) -> 
         return pick_cells(grid, explored, n)
     picks = (pick_cells({**grid, "regions": regions[:1]}, explored, home)
              + pick_cells({**grid, "regions": regions[1:]}, explored, n - home))
-    random.shuffle(picks)  # the first ones start from job boards: that should not be the home region only
+    random.shuffle(picks)  # the first ones start from paid work: that should not be the home region only
     return picks
 
 
@@ -187,15 +196,18 @@ def jobs_fit(customer: str) -> bool:
 
 
 def jobs_brief(industry: str, customer: str, region: str, focus: str) -> str:
-    boards = JOB_BOARDS.get(language(region), JOB_BOARDS["english"])
+    boards, searches = JOB_BOARDS.get(language(region), []), PAID_WORK.get(language(region), PAID_WORK["english"])
+    start = (f"Start with job boards, opening listing pages directly with `fetch` and searching the `site:` ones: {'; '.join(boards)}. "
+             "Then search" if boards else "Search")
     return (
         f"Start from money: find work that {customer.lower()} in {industry.lower()} already pay others to do again and "
-        f"again, in this market: {region}. First read job boards, opening listing pages directly with `fetch` "
-        f"and searching the `site:` ones: "
-        f"{'; '.join(boards)}. Look for the same kind of task posted by at least two or three different clients, and "
-        f"quote the posts with their budgets. Prefer specific, repetitive work over one-off projects such as 'build "
-        f"a website'. {FORUMS.get(language(region), '')}Then search forums for the pain behind that work: why they pay for it, what went wrong with "
-        f"freelancers or software. What counts as a good opportunity: {focus}"
+        f"again, in this market: {region}. {start} for small vacancies on employers' own sites, for people asking who can "
+        f"do a task for them, and for what others charge for it, e.g. {', '.join(f'`{s}`' for s in searches)}. Look for the "
+        f"same kind of task paid for by at least two or three different clients, and quote the posts with their pay, their "
+        f"date and the number of replies, if the page shows them. The best sign is fairly paid work that gets few replies, "
+        f"stays open for weeks or is posted again. Prefer specific, repetitive work over one-off projects such as 'build a "
+        f"website'. {FORUMS.get(language(region), '')}Then search forums for the pain behind that work: why they pay for it, "
+        f"what went wrong with freelancers or software. What counts as a good opportunity: {focus}"
     )
 
 

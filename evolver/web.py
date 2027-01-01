@@ -1,5 +1,6 @@
-"""Admin pages for evolver: a dashboard of the evolution, a page per finding, and settings (including the
-"Log in to Claude" button that links the subscription). Standard library only.
+"""Admin pages for evolver: a dashboard of the evolution, all ideas with buttons to vote on them, a page per finding
+with its test plan, and settings (including the "Log in to Claude" button that links the subscription). Standard
+library only.
 
 Served behind Caddy at https://1f517.com/evolver/ (Caddy strips the prefix; EVOLVER_BASE_PATH adds it
 back to links). Everything except /health needs the admin password, stored as a salted scrypt hash in
@@ -151,6 +152,18 @@ def safe_link(href: str, text: str) -> str:
     return f'<a href="{e(href)}" target="_blank" rel="noopener noreferrer">{e(text)}</a>'
 
 
+def year_html(year: int | None) -> str:
+    """When a quote was written, if known."""
+    import dates
+    if not year:
+        return ""
+    return f'<span class="old">from {year}, counts for half</span> · ' if dates.is_old(year) else f"from {year} · "
+
+
+def flash_html(message: str, error: str) -> str:
+    return (f'<p class="notice">{e(message)}</p>' if message else "") + (f'<p class="error">{e(error)}</p>' if error else "")
+
+
 def quote_html(quote: str, english: dict) -> str:
     """A quote in its own words, with the translation underneath if it is not in English."""
     if quote not in english:
@@ -160,17 +173,17 @@ def quote_html(quote: str, english: dict) -> str:
     return f"<blockquote>{e(quote)}</blockquote>{note}"
 
 
-def score_badge(score) -> str:
+def score_badge(score, high: float = 7, mid: float = 5) -> str:
     if score is None:
         return '<span class="score none">–</span>'
-    level = "high" if score >= 7 else "mid" if score >= 5 else "low"
+    level = "high" if score >= high else "mid" if score >= mid else "low"
     return f'<span class="score {level}">{score:.1f}</span>'
 
 
 def layout(title: str, body: str, active: str = "", refresh: int | None = None) -> str:
     nav = ""
     if active:
-        links = [("", "Dashboard", "dashboard"), ("settings", "Settings", "settings")]
+        links = [("", "Dashboard", "dashboard"), ("ideas", "Ideas", "ideas"), ("settings", "Settings", "settings")]
         items = "".join(f'<a href="{url(p)}"{" class=on" if active == k else ""}>{t}</a>' for p, t, k in links)
         nav = (f'<nav>{items}<form method="post" action="{url("logout")}"><button class="link">Log out</button>'
                f"</form></nav>")
@@ -261,10 +274,72 @@ def trend(r) -> str:
     return f'<div class="small muted">{change:+.1f}</div>' if abs(change) >= 0.05 else ""
 
 
-def page_dashboard() -> str:
+def evidence_counts(conn) -> dict[int, tuple[int, int]]:
+    """Idea -> pages in its dossier, and quotes about payment."""
+    return {r["idea"]: (r["pages"], r["payment"]) for r in conn.execute(
+        "SELECT idea, COUNT(DISTINCT url) pages, SUM(verdict='payment') payment FROM evidence"
+        " WHERE verdict IN ('need','payment','gap','against') GROUP BY idea")}
+
+
+def followed_up(conn) -> set[int]:
+    return {r[0] for r in conn.execute("SELECT DISTINCT json_extract(parents, '$[0]') FROM briefs WHERE kind='develop' AND status='done'")}
+
+
+def vote_form(idea: int, buttons: str, hidden: str = "") -> str:
+    return (f'<form method="post" action="{url("vote")}" class="vote"><input type="hidden" name="idea" value="{idea}">{hidden}{buttons}</form>')
+
+
+def idea_table(rows, counts: dict, had: set[int], rest_after: int, rated: bool, vote_from: bool = False, insert: tuple = ()) -> str:
+    """Ideas as a table. With `vote_from`, each row has buttons to vote. `insert`: (idea, html) puts a row above that idea."""
+    import evolver
+    import personal
+    out = []
+    for i, r in enumerate(rows):
+        d = json.loads(r["data"])
+        own_pages = len({q["url"] for q in json.loads(r["verification"] or "[]") if q["status"] == "verified"})
+        n_pages, n_payment = counts.get(r["id"], (own_pages, 0))
+        missing = json.loads(r["dossier"] or "{}").get("missing")
+        state = "resting" if evolver.resting(r, rest_after) else "improving" if r["id"] in had else "new"
+        if r["status"] == "declined":
+            state = "not for me"
+        below = f'<div class="small">{"Your note" if r["vote"] else "Missing"}: {e(r["vote_note"] if r["vote"] else missing)}</div>' if (r["vote_note"] if r["vote"] else missing) else ""
+        if personal.marked(r):
+            below += f'<div class="small ok">{plan_state(r)}</div>'
+        fit = f'<td data-label="Suits you">{score_badge(r["fit"], 7.5, 5)}</td>' if rated else ""
+        why = f'<div class="small muted">{e(r["fit_reason"])}</div>' if rated and r["fit_reason"] else ""
+        vote = ""
+        if vote_from:
+            after = rows[i + 1]["id"] if i + 1 < len(rows) else 0
+            hidden = f'<input type="hidden" name="at" value="{after}">'
+            buttons = ('<button name="vote" value="0" class="secondary">Undo</button>' if r["vote"] else
+                       '<button name="vote" value="1">Interesting</button><button name="vote" value="-1" class="secondary">Not for me</button>')
+            vote = f'<td class="votes">{vote_form(r["id"], buttons, hidden)}</td>'
+        if insert and insert[0] == r["id"]:
+            out.append(insert[1])
+        out.append(f"""<tr id="i{r['id']}"><td data-label="Score">{score_badge(r['score'])}{trend(r)}</td>{fit}
+<td class="text"><a href="{url(f'finding/{r["id"]}')}">{e(d.get('title'))}</a><div class="muted small">{e(d.get('customer'))}</div>{why}{below}</td>
+<td class="small">{e(short(r['industry'] or '–'))}<div class="muted">{e(short(r['customer_type'] or ''))}{' · ' + e(short(r['region'])) if r['region'] else ''}</div></td>
+<td class="small">{n_pages} page{'' if n_pages == 1 else 's'}<div class="muted">{n_payment} on payment</div></td><td class="small">{state}</td>{vote}</tr>""")
+    if insert and not insert[0]:
+        out.append(insert[1])
+    return (f'<table class="ideas"><thead><tr><th>Score</th>{"<th>Suits you</th>" if rated else ""}<th>Opportunity</th><th>Cell</th><th>Evidence</th><th>State</th>'
+            f'{"<th></th>" if vote_from else ""}</tr></thead><tbody>{"".join(out)}</tbody></table>')
+
+
+def plan_state(r) -> str:
+    """What became of the test plan of an idea that was marked as interesting."""
+    import personal
+    plan = json.loads(r["plan"] or "{}")
+    if "error" in plan:
+        return "The test plan could not be written; its page lets you try again."
+    return "Test plan ready" if plan else "Opus is writing a test plan now" if r["id"] in personal.WRITING else "A test plan is on its way"
+
+
+def page_dashboard(message: str = "", error: str = "") -> str:
     import claude_auth
     import evolver
     import grid as gridlib
+    import personal
     conn = evolver.db()
     try:
         st = evolver.STATE
@@ -273,10 +348,13 @@ def page_dashboard() -> str:
         gens_done = conn.execute("SELECT COUNT(*) FROM generations WHERE finished_at IS NOT NULL").fetchone()[0]
         total = conn.execute("SELECT COUNT(*) FROM findings").fetchone()[0]
         with_evidence = conn.execute("SELECT COUNT(*) FROM findings WHERE quotes_verified > 0").fetchone()[0]
-        elite_count = conn.execute("SELECT COUNT(*) FROM findings WHERE status='elite'").fetchone()[0]
         rest_after = int(settings["rest_after"])
-        resting = conn.execute("SELECT COUNT(*) FROM findings WHERE status='elite' AND stalled >= ?", (rest_after,)).fetchone()[0]
-        best = conn.execute("SELECT MAX(score) FROM findings WHERE status='elite'").fetchone()[0]
+        elites = sorted(conn.execute("SELECT * FROM findings WHERE status='elite'").fetchall(),
+                        key=lambda r: (personal.marked(r), personal.suits(r), personal.rank(r)), reverse=True)
+        had = followed_up(conn)
+        waiting = sum(r["id"] not in had and personal.suits(r) for r in elites)
+        best = max((r["score"] for r in elites), default=None)
+        pause = evolver.pause_length(conn)[0] / 60
         day_ago = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1)).isoformat(timespec="seconds")
         calls = conn.execute("SELECT role, COUNT(*) n, SUM(ok) ok FROM calls WHERE at > ? GROUP BY role",
                              (day_ago,)).fetchall()
@@ -284,10 +362,7 @@ def page_dashboard() -> str:
                               (day_ago,)).fetchone()[0]
         assessment = conn.execute("SELECT id, assessment FROM generations WHERE assessment IS NOT NULL"
                                   " ORDER BY id DESC LIMIT 1").fetchone()
-        elites = conn.execute("SELECT * FROM findings WHERE status='elite' ORDER BY score DESC").fetchall()
-        pages = {r["idea"]: (r["pages"], r["payment"]) for r in conn.execute(
-            "SELECT idea, COUNT(DISTINCT url) pages, SUM(verdict='payment') payment FROM evidence"
-            " WHERE verdict IN ('need','payment','gap','against') GROUP BY idea")}
+        counts = evidence_counts(conn)
         gens = conn.execute("""
             SELECT g.*, (SELECT COUNT(*) FROM briefs b WHERE b.generation=g.id) AS briefs,
                    (SELECT COUNT(*) FROM briefs b WHERE b.generation=g.id AND b.status='failed') AS failed,
@@ -310,7 +385,10 @@ def page_dashboard() -> str:
 <div><span class="label">Now</span><strong>{e(st['phase'])}</strong> {e(st.get('detail') or '')}{until}{login_note}</div>
 <div class="muted">since {when(st.get('since'))} · Claude {'linked' if linked else 'not linked'} ·
 searching with {"Claude's own search, because Keenable does not answer" if evolver.SERVICE['problem'] else 'Keenable'} ·
-{settings['briefs_per_gen']} workers per generation, every {settings['interval_min']:g} min</div></section>"""
+{settings['briefs_per_gen']} workers per generation, {pause:.0f} min between generations</div></section>"""
+    invite = "" if personal.about(settings) else f"""<section class="card invite"><strong>Who would run these services?</strong>
+Write a few lines about yourself. Evolver then shows how well each idea suits you, stops researching the ones that don't,
+and looks for ideas you could start. <a href="{url('settings')}#about">Fill in “About you” →</a></section>"""
 
     call_map = {c["role"]: c for c in calls}
     def calls_text(role):
@@ -320,7 +398,7 @@ searching with {"Claude's own search, because Keenable does not answer" if evolv
 <div><span class="num">{gens_done}</span><span class="label">generations</span></div>
 <div><span class="num">{total}</span><span class="label">findings</span></div>
 <div><span class="num">{with_evidence}</span><span class="label">with verified quotes</span></div>
-<div><span class="num">{elite_count}</span><span class="label">ideas in the pool ({resting} resting)</span></div>
+<div><span class="num">{len(elites)}</span><span class="label">ideas, {waiting} waiting for a first follow-up</span></div>
 <div><span class="num">{f'{best:.1f}' if best is not None else '–'}</span><span class="label">best score</span></div>
 <div><span class="num">{calls_text('worker')}</span><span class="label">worker runs, 24 h</span></div>
 <div><span class="num">{limits}</span><span class="label">usage-limit stops, 24 h</span></div>
@@ -331,23 +409,10 @@ searching with {"Claude's own search, because Keenable does not answer" if evolv
         assess = (f'<section class="card"><h2>Latest assessment <span class="muted">· generation {assessment["id"]}</span></h2>'
                   f'<p>{e(assessment["assessment"])}</p></section>')
 
-    if elites:
-        rows = []
-        for r in elites:
-            d = json.loads(r["data"])
-            own_pages = len({q["url"] for q in json.loads(r["verification"] or "[]") if q["status"] == "verified"})
-            n_pages, n_payment = pages.get(r["id"], (own_pages, 0))
-            missing = json.loads(r["dossier"] or "{}").get("missing")
-            state = "resting" if r["stalled"] >= rest_after else "active"
-            rows.append(f"""<tr><td>{score_badge(r['score'])}{trend(r)}</td>
-<td><a href="{url(f'finding/{r["id"]}')}">{e(d.get('title'))}</a><div class="muted small">{e(d.get('customer'))}</div>
-{f'<div class="small">Missing: {e(missing)}</div>' if missing else ''}</td>
-<td class="small">{e(short(r['industry'] or '–'))}<div class="muted">{e(short(r['customer_type'] or ''))}{' · ' + e(short(r['region'])) if r['region'] else ''}</div></td>
-<td class="num">{n_pages}</td><td class="num">{n_payment}</td><td class="small">{state}</td></tr>""")
-        elite_html = ('<table><thead><tr><th>Score</th><th>Opportunity</th><th>Cell</th><th>Pages</th><th>Payment quotes</th><th>State</th></tr></thead>'
-                      f'<tbody>{"".join(rows)}</tbody></table>')
-    else:
-        elite_html = '<p class="muted">No ideas in the pool yet.</p>'
+    shown = elites[:sum(map(personal.marked, elites)) + 12]
+    rated = any(r["fit"] is not None for r in elites)
+    elite_html = (idea_table(shown, counts, had, rest_after, rated) + f'<p><a href="{url("ideas")}">All {len(elites)} ideas, and your votes →</a></p>'
+                  if shown else '<p class="muted">No ideas in the pool yet.</p>')
 
     if gens:
         rows = []
@@ -356,7 +421,7 @@ searching with {"Claude's own search, because Keenable does not answer" if evolv
             rows.append(f"""<tr><td class="num">{g['id']}</td><td>{when(g['started_at'])}</td><td>{state}</td>
 <td class="num">{g['briefs']}{f' <span class="muted">({g["failed"]} failed)</span>' if g['failed'] else ''}</td>
 <td class="num">{g['found']}</td><td class="num">{g['verified']}</td><td class="num">{g['kept']}</td><td class="num">{g['merged']}</td>
-<td class="num">{f"{g['top10']:.2f}" if g['top10'] is not None else '–'}</td><td class="small">{e((g['assessment'] or '')[:220])}{'…' if g['assessment'] and len(g['assessment']) > 220 else ''}</td></tr>""")
+<td class="num">{f"{g['top10']:.2f}" if g['top10'] is not None else '–'}{f'<div class="small muted">{g["top10_you"]:.2f} for you</div>' if g['top10_you'] is not None else ''}</td><td class="small">{e((g['assessment'] or '')[:220])}{'…' if g['assessment'] and len(g['assessment']) > 220 else ''}</td></tr>""")
         gen_html = ('<table><thead><tr><th>Gen</th><th>Started</th><th></th><th>Workers</th><th>Findings</th>'
                     '<th>Verified</th><th>In pool</th><th>Merged</th><th>Top 10 average</th><th>Assessment</th></tr></thead>'
                     f'<tbody>{"".join(rows)}</tbody></table>')
@@ -369,15 +434,109 @@ searching with {"Claude's own search, because Keenable does not answer" if evolv
                         for p in problems)
         prob_html = f'<section class="card"><h2>Recent problems</h2><ul class="small">{items}</ul></section>'
 
-    body = (status + stats + assess
+    body = (flash_html(message, error) + status + invite + stats + assess
+            + f'<section class="card"><h2>{"Best ideas for you" if rated else "Best ideas"}</h2>{elite_html}</section>'
             + f'<section class="card"><h2>Niche grid <span class="muted">· industry × customer type</span></h2>{heat}</section>'
-            + f'<section class="card"><h2>Ideas <span class="muted">· best first, up to {settings['ideas_per_cell']} per cell</span></h2>{elite_html}</section>'
             + f'<section class="card"><h2>Generations</h2>{gen_html}</section>' + prob_html)
     return layout("Dashboard", body, "dashboard", refresh=60)
 
 
-def page_finding(fid: int) -> str | None:
+def page_ideas(query: dict, message: str = "", error: str = "") -> str:
+    """All ideas in groups, with buttons to vote. Right after a vote, a row in the same place confirms it and asks why."""
     import evolver
+    import personal
+    conn = evolver.db()
+    try:
+        settings = evolver.get_settings(conn)
+        rest_after = int(settings["rest_after"])
+        rows = conn.execute("SELECT * FROM findings WHERE status IN ('elite', 'declined')").fetchall()
+        counts, had, to_rate = evidence_counts(conn), followed_up(conn), personal.unrated(conn, settings)
+    finally:
+        conn.close()
+    rows.sort(key=lambda r: (personal.rank(r), r["id"]), reverse=True)
+    declined = [r for r in rows if r["status"] == "declined"]
+    pool = [r for r in rows if r["status"] == "elite"]
+    groups = [[r for r in pool if personal.marked(r)], [r for r in pool if personal.suits(r) and not personal.marked(r)],
+              [r for r in pool if not personal.suits(r)], declined]
+    rated = any(r["fit"] is not None for r in pool)
+    insert: tuple = ()
+    voted = next((r for r in rows if str(r["id"]) == query.get("voted") and r["vote"]), None)
+    if voted:
+        title, at = e(json.loads(voted["data"]).get("title")), query.get("at", "")
+        said = (f'<strong>{title}</strong> is marked as interesting. It keeps getting research, and Opus writes a test plan, which takes a few minutes.'
+                if voted["vote"] == 1 else f'<strong>{title}</strong> is now under “Not for me”, and gets no more research.')
+        ask = "What should it take into account? (optional)" if voted["vote"] == 1 else "Why not? Similar ideas then stay away too. (optional)"
+        hidden = f'<input type="hidden" name="at" value="{e(at)}">'
+        note = vote_form(voted["id"], f'<input name="note" maxlength="500" placeholder="{ask}" value="{e(voted["vote_note"])}">'
+                         f'<button name="vote" value="{voted["vote"]}">Save</button>', hidden + '<input type="hidden" name="done" value="1">')
+        undo = vote_form(voted["id"], '<button name="vote" value="0" class="link">Undo</button>', hidden)
+        insert = (int(at) if at.isdigit() and any(str(r["id"]) == at for r in rows) else 0, f'<tr id="voted" class="voted"><td colspan="7"><div>{said}</div><div class="row">{note}{undo}</div></td></tr>')
+
+    def table(group):
+        mine = insert if insert and (insert[0] in {r["id"] for r in group} or not insert[0] and group is groups[1]) else ()
+        return idea_table(group, counts, had, rest_after, rated, vote_from=True, insert=mine)
+
+    def folded(group, title, explanation):
+        return (f'<details class="card"{" open" if insert and insert[0] in {r["id"] for r in group} else ""}><summary>{title} <span class="muted">· {len(group)}</span></summary>'
+                f'<p class="muted small">{explanation}</p>{table(group)}</details>') if group else ""
+
+    rating = f'<p class="notice">Still comparing {to_rate} ideas with what you wrote about yourself. Reload this page in a few minutes.</p>' if to_rate else ""
+    invite = "" if personal.about(settings) else (f' <a href="{url("settings")}#about">Tell Evolver about yourself</a> to see how well each idea suits you.')
+    body = f"""<h1>Ideas</h1>{flash_html(message, error)}{rating}
+{f'<section class="card"><h2>Interesting to you</h2>{table(groups[0])}</section>' if groups[0] else ''}
+<section class="card"><h2>{'Best for you first' if rated else 'Best first'} <span class="muted">· {len(groups[1])}</span></h2>
+<p class="muted small">New: no follow-up yet. Improving: its last follow-up raised the score, so it gets another one. Resting: follow-ups stopped helping.{invite}</p>
+{table(groups[1]) if groups[1] or insert else '<p class="muted">No ideas yet.</p>'}</section>
+{folded(groups[2], "Don’t suit you", f"These score below {personal.MIN_FIT:g} on “suits you” and get no more research. Mark one as interesting to bring it back.")}
+{folded(groups[3], "Not for me", "Your own no’s. When the search finds one of these again, it stays here.")}"""
+    return layout("Ideas", body, "ideas")
+
+
+def plan_html(r) -> str:
+    """The test plan of an idea that was marked as interesting."""
+    plan = json.loads(r["plan"] or "{}")
+    again = (f'<form method="post" action="{url("plan")}"><input type="hidden" name="idea" value="{r["id"]}">'
+             f'<button class="link">{"Try again" if "error" in plan else "Write a new plan with what is known now"}</button></form>')
+    if not plan:
+        return (f'<section class="card"><h2>Test plan</h2><p class="muted">{plan_state(r)}. It looks up prices, places to find customers and '
+                'rules, so this takes a few minutes. Reload this page to see it.</p></section>')
+    if "error" in plan:
+        return f'<section class="card"><h2>Test plan</h2><p class="error">It could not be written: {e(plan["error"])}</p>{again}</section>'
+
+    def part(title, text):
+        return f"<h3>{title}</h3><p>{e(text)}</p>" if text else ""
+
+    def bullets(title, items):
+        return f"<h3>{title}</h3><ul>{''.join(f'<li>{i}</li>' for i in items)}</ul>" if items else ""
+    places = [f'<strong>{safe_link(p["url"], p["where"]) if p["url"] else e(p["where"])}</strong>: {e(p["how"])}' for p in plan["first_customers"]]
+    local = f'<div><h4>{e(plan["language"] or "In their language")}</h4><div class="letter">{e(plan["message_local"])}</div></div>' if plan["message_local"] else ""
+    return f"""<section class="card plan"><h2>Test plan <span class="muted">· written {when(r['plan_at'])}</span></h2>
+{part("What you offer", plan["offer"])}{part("What you ask for it", plan["price"])}
+{bullets("Where the first customers are", places)}
+<h3>A first message</h3><div class="letters"><div>{"<h4>English</h4>" if local else ""}<div class="letter">{e(plan["message"])}</div></div>{local}</div>
+{part("The first version", plan["first_version"])}{bullets("Step by step", map(e, plan["steps"]))}
+<dl><dt>Go on if</dt><dd>{e(plan["go"])}</dd><dt>Stop or change if</dt><dd>{e(plan["stop"])}</dd><dt>Costs</dt><dd>{e(plan["costs"])}</dd></dl>
+{bullets("What can go wrong", map(e, plan["risks"]))}
+<p class="muted small">Written by Opus from the dossier below and a few searches. Check prices and rules yourself before you rely on them.</p>{again}</section>"""
+
+
+def vote_card(r) -> str:
+    """What the person thinks of an idea, on its own page."""
+    if r["status"] in ("new", "requeue", "merged"):
+        return ""
+    back = '<input type="hidden" name="done" value="page">'
+    note = f'<input name="note" maxlength="500" placeholder="Why, or what to take into account (optional)" value="{e(r["vote_note"])}">'
+    if r["vote"]:
+        said = "You marked this idea as <strong>interesting</strong>." if r["vote"] == 1 else "You said this idea is <strong>not for you</strong>."
+        return (f'<div class="opinion"><div>{said}</div><div class="row">{vote_form(r["id"], note + f"<button name=vote value={r["vote"]} class=secondary>Save note</button>", back)}'
+                f'{vote_form(r["id"], "<button name=vote value=0 class=link>Undo</button>", back)}</div></div>')
+    no = '<button name="vote" value="-1" class="secondary">Not for me</button>' if r["status"] == "elite" else ""
+    return f'<div class="opinion">{vote_form(r["id"], note + f"<button name=vote value=1>Interesting</button>{no}", back)}</div>'
+
+
+def page_finding(fid: int, message: str = "", error: str = "") -> str | None:
+    import evolver
+    import personal
     import webtools
     conn = evolver.db()
     try:
@@ -402,18 +561,22 @@ def page_finding(fid: int) -> str | None:
     fields = cell + "".join(f"<dt>{label}</dt><dd>{e(d.get(key))}</dd>" for label, key in [
         ("Customer", "customer"), ("Pain", "pain"), ("Current workaround", "current_workaround"),
         ("Willingness to pay", "willingness_to_pay"), ("Service idea", "service_idea")] if d.get(key))
+    if r["fit"] is not None:
+        fields += f"<dt>Suits you</dt><dd>{score_badge(r['fit'], 7.5, 5)} {e(r['fit_reason'])}</dd>"
+    years = {(q["url"], q["quote"]): q["year"] for q in dossier}
+
     def how(link):
         return " in the search result" if webtools.is_unreadable(webtools.host_of(link)) else ""
     quotes = "".join(
         f'<li class="{e(q["status"])}">{quote_html(q["quote"], english)}'
         f'<div class="small">{"✓ verified" + how(q["url"]) if q["status"] == "verified" else "✗ " + e(q["status"])} · '
-        f'{safe_link(q["url"], q["url"])}</div></li>'
+        f'{year_html(years.get((q["url"], q["quote"])) or q.get("year"))}{safe_link(q["url"], q["url"])}</div></li>'
         for q in first_quotes)
 
     def link_list(rows):
         return ", ".join(f'<a href="{url(f"finding/{x["id"]}")}">#{x["id"]} {e(json.loads(x["data"]).get("title"))}</a>'
                          for x in rows) or "–"
-    status = {"elite": "resting" if r["stalled"] >= rest_after else "active", "superseded": "pushed out of its cell",
+    status = {"elite": "resting" if evolver.resting(r, rest_after) else "active", "declined": "not for you", "superseded": "pushed out of its cell",
               "reshaped": "replaced by a rewritten version", "retired": "retired",
               "new": "not judged yet", "requeue": "waiting to be judged again"}
     if r["merged_into"]:
@@ -432,15 +595,17 @@ def page_finding(fid: int) -> str | None:
     for key, label in (("need", "People with the need"), ("payment", "Payment"), ("gap", "Gaps in existing options"),
                        ("against", "Evidence against")):
         items = "".join(f'<li class="verified">{quote_html(q["quote"], english)}<div class="small">'
-                        f'{"verified" + how(q["url"]) + " · " if how(q["url"]) else ""}{safe_link(q["url"], q["url"])}</div></li>'
+                        f'{"verified" + how(q["url"]) + " · " if how(q["url"]) else ""}{year_html(q["year"])}{safe_link(q["url"], q["url"])}</div></li>'
                         for q in dossier if q["verdict"] == key)
         if items:
             dossier_html += f'<h3>{label}</h3><ul class="quotes">{items}</ul>'
-    body = f"""<p><a href="{url()}">← Dashboard</a></p>
+    body = f"""<p><a href="{url('ideas')}">← Ideas</a></p>{flash_html(message, error)}
 <section class="card"><h1>{score_badge(r['score'])} {e(d.get('title'))}</h1>
 <p class="muted">#{r['id']} · generation {r['generation']} · {e(status.get(r['status'], r['status']))}{merged}
-· found {when(r['created_at'])}</p>
-<dl>{fields}</dl>
+· found {when(r['created_at'])}</p>{vote_card(r)}
+<dl>{fields}</dl></section>
+{plan_html(r) if personal.marked(r) else ''}
+<section class="card">
 <h2>Judge</h2><p>{e(r['reason'] or '–')}</p>
 {dossier_html}
 <h2>{'First evidence' if dossier else 'Evidence'} <span class="muted">· {r['quotes_verified']} of {r['quotes_total']} quotes verified</span></h2>
@@ -448,27 +613,41 @@ def page_finding(fid: int) -> str | None:
 <h2>Lineage</h2><dl><dt>Builds on</dt><dd>{link_list(parents)}</dd><dt>Led to</dt><dd>{link_list(children)}</dd></dl>
 {f'<h2>Worker brief <span class="muted">· {e(brief["kind"])}</span></h2><p class="small">{e(english.get(brief["brief"]) or brief["brief"])}</p>' if brief else ''}
 </section>"""
-    return layout(d.get("title") or "Finding", body, "dashboard")
+    return layout(d.get("title") or "Finding", body, "ideas")
 
 
 def search_card() -> str:
     import evolver
     problem = evolver.SERVICE["problem"]
     has_key = (evolver.DATA / evolver.SEARCH_KEY).exists()
-    day, month = evolver.count_searches(86400), evolver.count_searches(30 * 86400)
+    day, month = evolver.count_searches(time.time() - 86400), evolver.count_searches(time.time() - 30 * 86400)
+    left = evolver.searches_left() if has_key else None
     state = (f"""<p class="error">Keenable does not answer: {e(problem)} Workers search with Claude's own search instead. That
 uses more of your plan's limits, so the rest between generations is {evolver.BACKUP_REST} times longer until Keenable answers again.</p>""" if problem else f"""<p>Workers search with Keenable, a free search service, {
 "with your API key: 100,000 searches a month" if has_key else "without a key: up to 1,000 searches an hour, and a monthly limit it does not publish"}.
 If it stops answering, they switch to Claude's own search. That uses more of your plan's limits, so the rest between
 generations is then {evolver.BACKUP_REST} times longer.</p>""")
     own = f" and {month['claude']} with Claude" if month["claude"] else ""
+    left_text = f" {left:,} free searches left, Keenable says." if left is not None else ""
     return f"""<section class="card"><h2>Web search</h2>{state}
-<p class="muted small">{day['keenable']} searches with Keenable in the last 24 hours; {month['keenable']}{own} in the last 30 days.</p>
+<p class="muted small">{day['keenable']} searches with Keenable in the last 24 hours; {month['keenable']}{own} in the last 30 days.{left_text}</p>
 <form method="post" action="{url('search/key')}" class="inline">
 <input name="key" type="password" placeholder="{'Replace the Keenable API key' if has_key else 'Paste a Keenable API key'}" required autocomplete="off" spellcheck="false">
 <button>Save key</button></form>
 <p class="muted small">A free key needs an account at {safe_link('https://app.keenable.ai/signup', 'keenable.ai')}, no payment card. It is kept on this server only.</p>
 {f'<form method="post" action="{url("search/key/remove")}"><button class="link">Remove the key</button></form>' if has_key else ''}</section>"""
+
+
+def profile_card(s: dict) -> str:
+    """The profile: who would run the services."""
+    import personal
+    fields = "".join(f'<label>{label}<textarea name="{key}" rows="2" maxlength="600" placeholder="{e(example)}">{e(s["profile"].get(key))}</textarea></label>'
+                     for key, label, example in personal.PROFILE)
+    return f"""<section class="card" id="about"><h2>About you</h2>
+<p class="muted small">The person who would run the services. Every idea gets a second score for how well it suits you. Ideas that don't suit
+you get no more research, and new briefs take this into account. It is kept on this server and sent only to Claude, which is told to keep
+it out of its web searches. Names and addresses are not needed.</p>
+<form method="post" action="{url('profile')}" class="stack">{fields}<div class="row"><button>Save</button></div></form></section>"""
 
 
 def page_settings(message: str = "", error: str = "") -> str:
@@ -510,9 +689,9 @@ def page_settings(message: str = "", error: str = "") -> str:
 <form method="post" action="{url('claude/start')}"><button>Log in to Claude</button></form>"""
 
     grid = gridlib.normalize(s["grid"])
-    flash = (f'<p class="notice">{e(message)}</p>' if message else "") + (f'<p class="error">{e(error)}</p>' if error else "")
     paused = s["paused"]
-    body = f"""<h1>Settings</h1>{flash}
+    body = f"""<h1>Settings</h1>{flash_html(message, error)}
+{profile_card(s)}
 <section class="card"><h2>Claude subscription</h2>{claude_html}</section>
 {search_card()}
 <section class="card"><h2>Evolution</h2>
@@ -522,9 +701,10 @@ def page_settings(message: str = "", error: str = "") -> str:
 <div class="row">
 <label>Workers per generation <input type="number" name="briefs_per_gen" min="1" max="200" value="{s['briefs_per_gen']}"></label>
 <label>Workers at the same time <input type="number" name="concurrency" min="1" max="10" value="{s['concurrency']}"></label>
-<label>Minutes between generations <input type="number" name="interval_min" min="5" max="1440" step="any" value="{s['interval_min']:g}"></label>
+<label>Minutes between generations, at least <input type="number" name="interval_min" min="5" max="1440" step="any" value="{s['interval_min']:g}"></label>
 </div>
-<p class="muted small">Every worker and judge call uses your Claude plan's usage limits, which your own Claude use shares.</p>
+<p class="muted small">Every worker and judge call uses your Claude plan's usage limits, which your own Claude use shares. The time between
+generations grows by itself if the searches would go over Keenable's free 100,000 a month.</p>
 <button>Save</button></form></section>
 <section class="card"><h2>Niche grid</h2>
 <p class="muted small">Explore briefs go to the least-searched industry × customer type × region cells; each
@@ -539,7 +719,7 @@ findings already placed keep their labels (labels no longer listed show up as �
 </div>
 <div class="row">
 <label>Workers building on ideas (%) <input type="number" name="exploit_share" min="0" max="90" step="5" value="{round(float(s['exploit_share']) * 100)}"></label>
-<label>Exploring workers that start from job boards (%) <input type="number" name="jobs_share" min="0" max="100" step="5" value="{round(float(s['jobs_share']) * 100)}"></label>
+<label>Exploring workers that start from paid work (%) <input type="number" name="jobs_share" min="0" max="100" step="5" value="{round(float(s['jobs_share']) * 100)}"></label>
 <label>Exploring workers for the first region in the list (%, 0 = all regions alike) <input type="number" name="home_share" min="0" max="100" step="5" value="{round(float(s['home_share']) * 100)}"></label>
 <label>Minimum score to enter the pool <input type="number" name="min_elite_score" min="0" max="10" step="0.5" value="{float(s['min_elite_score']):g}"></label>
 <label>Ideas per cell <input type="number" name="ideas_per_cell" min="1" max="10" value="{s['ideas_per_cell']}"></label>
@@ -592,7 +772,7 @@ def action_grid(form: dict) -> tuple[str, str]:
         home_share = min(100, max(0, float(form.get("home_share", "0")))) / 100
         min_score = min(10.0, max(0.0, float(form.get("min_elite_score", "5"))))
         per_cell = min(10, max(1, int(form.get("ideas_per_cell", "3"))))
-        rest_after = min(20, max(1, int(form.get("rest_after", "2"))))
+        rest_after = min(20, max(1, int(form.get("rest_after", "1"))))
     except ValueError:
         return "", "Those numbers did not look right."
     conn = evolver.db()
@@ -613,6 +793,62 @@ def action_grid_reset() -> tuple[str, str]:
     finally:
         conn.close()
     return "The grid is back to the defaults.", ""
+
+
+def action_profile(form: dict) -> tuple[str, str]:
+    import evolver
+    import personal
+    profile = {key: " ".join(form.get(key, "").split())[:600] for key, _, _ in personal.PROFILE}
+    conn = evolver.db()
+    try:
+        evolver.save_settings(conn, {"profile": profile})
+        if not any(profile.values()):
+            with conn:
+                conn.execute("UPDATE findings SET fit=NULL, fit_reason=NULL, fit_key=NULL")
+            return "Saved. Without a profile, all ideas count as suitable.", ""
+        to_rate = personal.unrated(conn, evolver.get_settings(conn))
+    finally:
+        conn.close()
+    personal.ASK.set()
+    return f"Saved. Opus now compares {to_rate} ideas with this, which takes a few minutes. You see the result on the Ideas page." if to_rate else "Saved.", ""
+
+
+def action_vote(form: dict) -> tuple[str, str, str]:
+    """Returns the page to go to as well: the next idea in the list, or the idea's own page."""
+    import evolver
+    import personal
+    idea, value, at, done = form.get("idea", ""), form.get("vote", ""), form.get("at", ""), form.get("done", "")
+    if not idea.isdigit() or value not in ("1", "0", "-1"):
+        return "", "That vote did not look right.", "ideas"
+    conn = evolver.db()
+    try:
+        known = personal.vote(conn, int(idea), int(value), form.get("note"))
+    finally:
+        conn.close()
+    personal.ASK.set()
+    if done == "page":
+        return ("Saved.", "", f"finding/{idea}") if known else ("", "This idea can't be voted on.", f"finding/{idea}")
+    if not known:
+        return "", "This idea can't be voted on any more.", "ideas"
+    if done or value == "0":  # the reason is in, or the vote is taken back
+        return "", "", f"ideas#i{at if at.isdigit() and value != '0' else idea}"
+    return "", "", f"ideas?voted={idea}&at={at if at.isdigit() else 0}#voted"
+
+
+def action_plan(form: dict) -> tuple[str, str, str]:
+    import evolver
+    import personal
+    idea = form.get("idea", "")
+    if not idea.isdigit():
+        return "", "Which idea?", "ideas"
+    conn = evolver.db()
+    try:
+        with conn:
+            conn.execute("UPDATE findings SET plan=NULL, plan_at=NULL WHERE id=? AND vote=1", (int(idea),))
+    finally:
+        conn.close()
+    personal.ASK.set()
+    return "", "", f"finding/{idea}"
 
 
 def action_claude_start() -> tuple[str, str]:
@@ -639,6 +875,7 @@ def action_claude_code(code: str) -> tuple[str, str]:
     global _login
     import claude_auth
     import evolver
+    import personal
     with _login_lock:
         login = _login
         if not login or login.state != "waiting_for_code" or login.expired:
@@ -659,6 +896,7 @@ def action_claude_code(code: str) -> tuple[str, str]:
     finally:
         conn.close()
     evolver.WAKE.set()
+    personal.ASK.set()
     if check["ok"]:
         return "Claude is linked. " + check["message"], ""
     return "", "A token was saved, but the test call failed: " + check["message"]
@@ -781,7 +1019,7 @@ class Handler(BaseHTTPRequestHandler):
     def form(self) -> dict:
         length = min(int(self.headers.get("Content-Length") or 0), 20000)
         raw = self.rfile.read(length).decode("utf-8", "replace")
-        return {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}
+        return {k: v[0] for k, v in urllib.parse.parse_qs(raw, keep_blank_values=True).items()}
 
     def same_origin(self) -> bool:
         if not ORIGIN:
@@ -794,7 +1032,7 @@ class Handler(BaseHTTPRequestHandler):
     # routes
 
     def do_GET(self):
-        path = urllib.parse.urlsplit(self.path).path
+        path, query = urllib.parse.urlsplit(self.path).path, urllib.parse.urlsplit(self.path).query
         if path == "/health":
             return self.send(200, "ok", "text/plain")
         if path == "/static/style.css":
@@ -805,11 +1043,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.redirect("login")
         message, error = _flash.pop(_key(self.cookie() or ""), ("", ""))
         if path == "/":
-            return self.send(200, page_dashboard())
+            return self.send(200, page_dashboard(message, error))
+        if path == "/ideas":
+            return self.send(200, page_ideas({k: v[0] for k, v in urllib.parse.parse_qs(query).items()}, message, error))
         if path == "/settings":
             return self.send(200, page_settings(message, error))
         if path.startswith("/finding/") and path[9:].isdigit():
-            page = page_finding(int(path[9:]))
+            page = page_finding(int(path[9:]), message, error)
             if page:
                 return self.send(200, page)
         self.send(404, layout("Not found", '<p>Not found.</p>', "dashboard"))
@@ -838,6 +1078,9 @@ class Handler(BaseHTTPRequestHandler):
 
         actions = {
             "/settings": lambda: action_settings(form),
+            "/profile": lambda: action_profile(form),
+            "/vote": lambda: action_vote(form),
+            "/plan": lambda: action_plan(form),
             "/grid": lambda: action_grid(form),
             "/grid/reset": action_grid_reset,
             "/claude/start": action_claude_start,
@@ -854,10 +1097,10 @@ class Handler(BaseHTTPRequestHandler):
         action = actions.get(path)
         if not action:
             return self.send(404, "Not found", "text/plain")
-        message, error = action()
+        message, error, *target = action()
         if message or error:
             _flash[_key(self.cookie() or "")] = (message, error)
-        self.redirect("settings")
+        self.redirect(target[0] if target else "settings")
 
     @staticmethod
     def _cancel_login():

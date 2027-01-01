@@ -50,6 +50,10 @@ class BlockedURL(Exception):
     pass
 
 
+class ClosedPage(BlockedURL):
+    """The site's robots.txt asks programs not to open this page."""
+
+
 def check_public_url(url: str) -> None:
     """Refuse anything but http(s) URLs that resolve only to public addresses.
 
@@ -130,11 +134,14 @@ def _normalize_lines(text: str) -> str:
 # --- sites that cannot be read -----------------------------------------------------------------
 
 ALWAYS_UNREADABLE = ("reddit.com", "redd.it")  # Reddit refuses anonymous access; needs its API (not set up yet)
+# Sites that don't allow programs, by their terms or for all that matters here by their robots.txt (checked 2027-01-01).
+# Freelancer.com has a site per country. They are never opened; what a search result shows of a page can be quoted.
+_OFF_LIMITS = re.compile(r"(^|\.)(freelancer\.(com?\.)?[a-z]{2,3}|(hoofdkraan|freelance|burpel|higherlevel)\.nl|404works\.com)$")
 TINY_PAGE = 300                 # a page with less text than this is a login wall or needs JavaScript
 LEARN_WINDOW = 14 * 86400       # older failures are forgotten, so a blocked site gets another chance
 LEARN_MIN_FAILURES = 5
 LEARN_MAX_SUCCESS = 0.1
-_REFUSED = ("HTTP 401", "HTTP 403", "HTTP 429", "HTTP 451", "HTTP 503")
+_REFUSED = ("HTTP 401", "HTTP 403", "HTTP 429", "HTTP 451", "HTTP 503", "robots.txt")
 _SHARED_SUFFIX = re.compile(r"^(co|com|org|net|gov|ac|edu)\.[a-z]{2}$")
 
 
@@ -202,7 +209,7 @@ def is_unreadable(host: str) -> bool:
             except (OSError, ValueError):
                 pass
     host = host.lower()
-    return any(host == h or host.endswith("." + h) for h in ALWAYS_UNREADABLE + _learned)
+    return bool(_OFF_LIMITS.search(host)) or any(host == h or host.endswith("." + h) for h in ALWAYS_UNREADABLE + _learned)
 
 
 # --- fetching a page ---------------------------------------------------------------------------
@@ -215,13 +222,72 @@ def request_url(url: str) -> str:
     return urllib.parse.quote(urllib.parse.urlunsplit(parts), safe=string.punctuation)
 
 
+ROBOTS_AGE = 86400  # seconds before a site's robots.txt is read again
+_robots: dict[str, tuple[float, list[tuple[str, bool]]]] = {}  # per site: when it was read, and its rules for programs
+
+
+def robots_rules(text: str) -> list[tuple[str, bool]]:
+    """The rules of a robots.txt for programs it does not name: (path, allowed)."""
+    rules, agents, last = [], [], ""
+    for line in text.splitlines():
+        key, _, value = line.split("#")[0].partition(":")
+        key, value = key.strip().lower(), value.strip()
+        if key == "user-agent":
+            agents = [*(agents if last == key else []), value]
+        elif key in ("allow", "disallow") and "*" in agents and value:
+            rules.append((urllib.parse.unquote(value), key == "allow"))
+        last = key or last
+    return rules
+
+
+def _rule_fits(rule: str, path: str) -> bool:
+    """A rule is the start of a path. In it, * stands for anything, and $ at the end for the end of the path."""
+    pieces, at = rule.removesuffix("$").split("*"), 0
+    for i, piece in enumerate(pieces):
+        if rule.endswith("$") and i == len(pieces) - 1:
+            return path.endswith(piece) and (len(path) - len(piece) >= at if i else path == piece)
+        found = path.find(piece, at)
+        if found < 0 or i == 0 and found:
+            return False
+        at = found + len(piece)
+    return True
+
+
+def may_open(url: str) -> bool:
+    """Does the site let programs open this page? The longest rule that fits decides; without a robots.txt all is open."""
+    parts = urllib.parse.urlsplit(url)
+    site = f"{parts.scheme}://{parts.netloc}"
+    read, rules = _robots.get(site, (None, []))
+    if read is None or time.monotonic() - read > ROBOTS_AGE:
+        try:
+            with _opener.open(urllib.request.Request(site + "/robots.txt", headers={"User-Agent": USER_AGENT}), timeout=6) as resp:
+                rules = robots_rules(resp.read(500_000).decode("utf-8-sig", "replace"))
+        except Exception:  # noqa: BLE001 - there is none, or the site is down, which opening the page will show
+            rules = []
+        _robots[site] = time.monotonic(), rules
+    path = urllib.parse.unquote((parts.path or "/") + (f"?{parts.query}" if parts.query else ""))
+    return max(((len(rule), allowed) for rule, allowed in rules if _rule_fits(rule, path)), default=(0, True))[1]
+
+
 def fetch_text(url: str, timeout: float = 20.0) -> tuple[str, str]:
     """Return (title, text) of a public web page. Raises on errors."""
     if is_unreadable(host_of(url)):
-        raise BlockedURL(f"{host_of(url)} refuses automated reading, so none of its pages can be opened. "
+        raise BlockedURL(f"{host_of(url)} does not allow automated reading, so none of its pages can be opened. "
                          "Use the text in the search results, or another site.")
     url = request_url(url)
+    try:
+        return _read_page(url, timeout)
+    except urllib.error.URLError as e:
+        # Search results leave out "www.", and some certificates are only valid with it.
+        if "Hostname mismatch" not in str(e) or "://www." in url:
+            raise
+        return _read_page(url.replace("://", "://www.", 1), timeout)
+
+
+def _read_page(url: str, timeout: float) -> tuple[str, str]:
     check_public_url(url)
+    if not may_open(url):
+        raise ClosedPage(f"{host_of(url)} asks programs not to open this page. Use the text in the search results, or another site.")
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "text/html,text/plain,*/*;q=0.5"})
     with _opener.open(req, timeout=timeout) as resp:
         ctype = resp.headers.get("Content-Type", "")
@@ -252,6 +318,9 @@ _BUSY = ("public_rate_limit_per_second", "rate_limit_per_second", "search_rate_l
 
 class SearchRefused(Exception):
     """The search service does not answer for now: free allowance used up, key rejected, or an outage."""
+
+
+_left: int | None = None  # searches left in the free allowance, as the service said in its last answer
 
 
 def search_key() -> str | None:
@@ -287,6 +356,13 @@ def _wait_turn() -> None:
         time.sleep(slot - now)
 
 
+def _note_allowance(reply: dict) -> dict:
+    global _left
+    left = (reply.get("usage") or {}).get("credits_remaining")
+    _left = left if isinstance(left, int) else None
+    return reply
+
+
 def _ask_service(body: dict, key: str | None, retries: int, timeout: float) -> dict:
     headers = {"Content-Type": "application/json", "User-Agent": CLIENT,
                **({"X-API-Key": key} if key else {"X-Keenable-Title": CLIENT})}
@@ -296,7 +372,7 @@ def _ask_service(body: dict, key: str | None, retries: int, timeout: float) -> d
         _wait_turn()
         try:
             with urllib.request.urlopen(urllib.request.Request(url, json.dumps(body).encode(), headers), timeout=timeout) as resp:
-                return json.load(resp)
+                return _note_allowance(json.load(resp))
         except urllib.error.HTTPError as e:
             try:
                 info = dict(json.loads(e.read()))
@@ -343,18 +419,18 @@ def page_key(url: str) -> str:
 def _remember(results: list[dict]) -> None:
     if SEEN_FILE:
         with open(SEEN_FILE, "a", encoding="utf-8") as f:
-            f.writelines(json.dumps({"url": r["url"], "text": f"{r['title']}\n{r['text']}"}, ensure_ascii=False) + "\n"
+            f.writelines(json.dumps({"url": r["url"], "date": r["date"], "text": f"{r['title']}\n{r['text']}"}, ensure_ascii=False) + "\n"
                          for r in results)
 
 
-def seen_text(path) -> dict[str, list[str]]:
-    """page_key -> the paragraphs that search results showed of that page."""
-    seen: dict[str, list[str]] = {}
+def seen_text(path) -> dict[str, tuple[list[str], str]]:
+    """page_key -> the paragraphs that search results showed of that page, and the date they gave for it."""
+    seen: dict[str, tuple[list[str], str]] = {}
     try:
         with open(path, encoding="utf-8") as f:
             for line in f:
                 entry = json.loads(line)
-                seen.setdefault(page_key(entry["url"]), []).extend(entry["text"].splitlines())
+                seen.setdefault(page_key(entry["url"]), ([], entry.get("date") or ""))[0].extend(entry["text"].splitlines())
     except (OSError, ValueError):
         pass
     return seen
@@ -486,7 +562,7 @@ def call_tool(name: str, args: dict) -> tuple[str, bool]:
             except SearchRefused as e:
                 _log({"tool": "search", "query": query, "refused": str(e)})
                 return f"The search service is not answering ({e}). Finish with what you have.", True
-            _log({"tool": "search", "via": "keenable", "query": query, "n": len(results)})
+            _log({"tool": "search", "via": "keenable", "query": query, "n": len(results), **({} if _left is None else {"left": _left})})
             _remember(results)
             left = f"\n\n(Searches left: {SEARCH_BUDGET - _searches})" if SEARCH_BUDGET else ""
             return ("\n\n".join(
@@ -518,6 +594,8 @@ def call_tool(name: str, args: dict) -> tuple[str, bool]:
             return (f"Title: {title}\n\n" if title else "") + text[:limit] + more, False
         return f"unknown tool: {name}", True
     except BlockedURL as e:
+        if isinstance(e, ClosedPage):
+            _log({"tool": name, "error": "robots.txt", "args": args})
         return f"blocked: {e}", True
     except urllib.error.HTTPError as e:
         _log({"tool": name, "error": f"HTTP {e.code}", "args": args})

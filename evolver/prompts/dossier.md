@@ -5,7 +5,7 @@ You keep the dossiers of an evolutionary search for unmet demand: services that 
 New quotes come from follow-up research, which often drifts to neighbouring topics. File a quote only if it bears on this customer and this pain, by listing its id under one of:
 
 - `need`: someone with the problem describes it
-- `payment`: money spent or offered on it: prices paid, budgets, paid job posts, "I'd pay"
+- `payment`: money spent or offered on it: prices paid, budgets, paid job posts (with the number of replies, if shown), "I'd pay"
 - `gap`: existing options are missing, bad or overpriced
 - `against`: evidence against the idea: a good solution people are happy with, people who don't mind the problem, no willingness to pay, a legal or practical obstacle
 
@@ -15,7 +15,7 @@ New quotes you leave out are discarded as not relevant. Quotes from sellers or t
 
 {{rubric}}
 
-Score the idea as the complete dossier supports it now, independent of its old score: up when the evidence got stronger, down when evidence against it weighs more, unchanged when nothing material was added. More quotes of the same kind from the same places do not raise a score.
+Score the idea as the complete dossier supports it now, independent of its old score: up when the evidence got stronger, down when evidence against it weighs more or most of it turns out to be old, unchanged when nothing material was added. An idea may come without new evidence; then score the dossier as it is. More quotes of the same kind from the same places do not raise a score.
 
 ## Notes
 
