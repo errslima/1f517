@@ -195,10 +195,14 @@ def _insert(conn, table: str, **values) -> int:
 
 
 def _made_by(conn, table: str, request: str) -> int | None:
-    """The row this form made when it was sent before."""
-    if not re.fullmatch(r"[\w-]{16,80}", request or ""):
+    """The row this form made when it was sent before. A request id can end in a dot and a checksum of what was in the form:
+    then the same form with something else in it is refused, instead of being taken for the first one."""
+    if not re.fullmatch(r"[\w-]{16,80}(\.[0-9a-f]{16})?", request or ""):
         raise Refused("This form is no longer valid. Open the page again and send it once more.")
     row = conn.execute(f"SELECT id FROM {table} WHERE request_id=?", (request,)).fetchone()
+    form, dot, _ = request.partition(".")
+    if not row and dot and conn.execute(f"SELECT 1 FROM {table} WHERE request_id>? AND request_id<?", (form + ".", form + "/")).fetchone():
+        raise Refused("You sent this form before, with something else in it, and that was saved. Send it once more if you want to add this as well.")
     return row["id"] if row else None
 
 
@@ -249,7 +253,10 @@ def save_offer(conn, request: str, fields: dict, offer: int | None = None, by: s
         values = {k: _text(fields.get(k), k) for k in TERMS if k != "fee_cents"}
         values["fee_cents"] = _amount(fields.get("fee_cents"), "The price", least=1)
         values["scenarios"] = json.dumps(clean_scenarios(fields.get("scenarios")), ensure_ascii=False)
-        values["sources"] = json.dumps([t for s in (fields.get("sources") or [])[:SOURCES] if (t := _text(s, "source"))], ensure_ascii=False)
+        sources = [t for s in fields.get("sources") or [] if (t := _text(s, "source"))]
+        if len(sources) > SOURCES:
+            raise Refused(f"That is {len(sources)} sources, and at most {SOURCES} fit.")
+        values["sources"] = json.dumps(sources, ensure_ascii=False)
         now = evolver.now_iso()
         stamps = {"written_by": by, "created_at": now, "changed_at": now, "request_id": request}
         if offer is None:
@@ -322,7 +329,9 @@ def save_experiment(conn, request: str, version_id: int, plan: dict, start: bool
     Only one test runs at a time, unless the person ticked the box for a second one."""
     with transaction(conn):
         if (made := _made_by(conn, "experiments", request)) is not None:
-            return made
+            if not start:
+                return made
+            experiment = made  # the same plan, and now it starts
         row = _row(conn, "experiments", experiment, "test") if experiment is not None else None
         if row and row["status"] != "draft":
             if start:  # the same form again: the test runs already

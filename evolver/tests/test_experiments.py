@@ -619,8 +619,18 @@ class Twice(Record):
         self.assertIn(x.actuals(self.conn, test)["minutes"]["selling"], (40, 50))
 
     def test_a_form_without_a_request(self):
-        for request in ("", "short", "x" * 81, "with spaces and more"):
+        for request in ("", "short", "x" * 81, "with spaces and more", "long-enough-to-pass.but-no-checksum"):
             self.assertRefused("no longer valid", x.save_offer, self.conn, request, self.TERMS)
+
+    def test_the_same_form_with_something_else_in_it(self):
+        test, form = self.trial(), self.rid()
+        first, second = f"{form}.{'a' * 16}", f"{form}.{'b' * 16}"
+        made = x.add_entry(self.conn, first, test, "time", category="selling", minutes=30)
+        self.assertEqual(x.add_entry(self.conn, first, test, "time", category="selling", minutes=30), made)
+        self.assertRefused("You sent this form before", x.add_entry, self.conn, second, test, "time", category="selling", minutes=40)
+        self.assertRefused("You sent this form before", x.correct, self.conn, second, made, category="selling", minutes=40)
+        other = f"{form}0.{'b' * 16}"  # the id of another form that begins the same
+        self.assertNotEqual(x.add_entry(self.conn, other, test, "time", category="selling", minutes=40), made)
 
     def test_offer_and_test_in_one_step(self):
         def both(plan):
