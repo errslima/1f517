@@ -16,6 +16,8 @@ The judge and the dossier review share one scoring scale, [prompts/rubric.md](pr
 
 Each worker gets at most 5 searches, so that it reads pages instead of piling up results. With 40 workers per generation and an hour between generations, that comes to about 100,000 searches a month. Before each generation the tool log is read for sites that refused nearly every fetch in the last 14 days (`sites.json`), so workers don't try to open them. Workers also get a short list of sites that gave good evidence for the same industry and language. Replies with damaged JSON are repaired by [jsonfix.py](jsonfix.py), or by one small model call if that fails.
 
+**Languages.** Workers read and quote pages in any language, but everything written about an idea is in English. The prompts ask for that, and before judging, Haiku checks the new findings and translates any text a worker still wrote in another language ([prompts/translate.md](prompts/translate.md)). Quotes keep their own words, because they are checked against the page; the idea's page shows an English translation underneath. Quotes are translated during the rest between generations, the ideas in the pool first.
+
 **Is it working?** The generations table shows the average score of the ten best ideas after each generation. It should rise.
 
 To keep the search to one market, name it in the focus and list its regions in the grid. The judge then caps ideas that depend on another country's rules at 4, below the pool's minimum, and ideas without evidence from the market at 6. The first region in the list can get a fixed share of the exploring workers.

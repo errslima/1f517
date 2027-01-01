@@ -22,6 +22,8 @@ A finding marked `rewritten` is a new version of a stalled idea, built on quotes
 
 In `missing`, name the one piece of evidence that would raise the score most, concretely enough to search for, e.g. "paid job posts or price quotes for this task" or "what users say about Jobber's quoting feature".
 
+Write everything in English, whatever language the quotes are in. If you repeat words from a quote in another language, translate them.
+
 Reply with only a JSON object, no prose before or after:
 
 {

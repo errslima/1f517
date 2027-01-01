@@ -19,9 +19,10 @@ Evidence rules (strict):
 - Quotes should be 1–3 sentences long, from one paragraph, and show the point in the person's own words. Some forums put an automatic summary above a thread ("A store owner reports…"): never quote that, quote what people wrote themselves.
 - Lists of jobs or ads change every day, and a search result can show an older copy. Open the list, or the job's own page, with `fetch` and quote what it says now.
 - Quote the people who have the problem or pay to have it solved: forum posts, reviews, complaints, job posts. What a vendor, agency, blog or guide says about its customers is not evidence of a need; such a page only counts for its own prices, in `willingness_to_pay` or as a `payment` or `gap` quote. Leave out a finding that no such person speaks for.
+- A quote stays in the language of its page. Never translate it.
 - If you find no real evidence, return empty lists. That is a valid, useful result.
 
-When you are done, reply with only a JSON object (no prose before or after), in this shape. Escape double quotes inside strings as \".
+When you are done, reply with only a JSON object (no prose before or after), in this shape. Write every field in English, also when the pages and this brief's market use another language; only `quote` keeps the original words. Escape double quotes inside strings as \".
 
 {
   "findings": [

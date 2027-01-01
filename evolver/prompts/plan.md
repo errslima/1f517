@@ -13,6 +13,8 @@ Choosing ideas: spread the briefs. Every idea marked `rewritten` needs at least 
 
 Workers can read forums and community boards, Q&A and help communities, freelance job boards that show posts publicly, and local-language forums. They cannot open Reddit, Stack Exchange, Trustpilot, G2, Capterra, Upwork or Facebook, so never send them there. Hacker News is only useful for software and freelance topics in English.
 
+Write the assessment and the briefs in English. When the pages to search are in another language, say which, and add a few search terms in that language.
+
 List the idea ids each brief builds on in `parents`, the main one first.
 
 Reply with only a JSON object, no prose before or after:

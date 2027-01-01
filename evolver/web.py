@@ -151,6 +151,15 @@ def safe_link(href: str, text: str) -> str:
     return f'<a href="{e(href)}" target="_blank" rel="noopener noreferrer">{e(text)}</a>'
 
 
+def quote_html(quote: str, english: dict) -> str:
+    """A quote in its own words, with the translation underneath if it is not in English."""
+    if quote not in english:
+        note = '<div class="english muted">Not translated yet.</div>' if quote else ""
+    else:
+        note = f'<div class="english"><span class="muted">In English:</span> {e(english[quote])}</div>' if english[quote] else ""
+    return f"<blockquote>{e(quote)}</blockquote>{note}"
+
+
 def score_badge(score) -> str:
     if score is None:
         return '<span class="score none">–</span>'
@@ -380,6 +389,8 @@ def page_finding(fid: int) -> str | None:
         parents = conn.execute(f"SELECT id, data, score FROM findings WHERE id IN ({','.join('?' * len(parent_ids))})",
                                parent_ids).fetchall() if parent_ids else []
         dossier = evolver.dossier_rows(conn, fid)
+        first_quotes = json.loads(r["verification"] or "[]")
+        english = evolver.translations(conn, [q["quote"] for q in [*dossier, *first_quotes]] + ([brief["brief"]] if brief else []))
         rest_after = int(evolver.get_settings(conn)["rest_after"])
         children = [c for c in conn.execute("SELECT id, data, score, parents, status FROM findings WHERE parents != '[]'")
                     if fid in json.loads(c["parents"] or "[]")]
@@ -394,10 +405,10 @@ def page_finding(fid: int) -> str | None:
     def how(link):
         return " in the search result" if webtools.is_unreadable(webtools.host_of(link)) else ""
     quotes = "".join(
-        f'<li class="{e(q["status"])}"><blockquote>{e(q["quote"])}</blockquote>'
+        f'<li class="{e(q["status"])}">{quote_html(q["quote"], english)}'
         f'<div class="small">{"✓ verified" + how(q["url"]) if q["status"] == "verified" else "✗ " + e(q["status"])} · '
         f'{safe_link(q["url"], q["url"])}</div></li>'
-        for q in json.loads(r["verification"] or "[]"))
+        for q in first_quotes)
 
     def link_list(rows):
         return ", ".join(f'<a href="{url(f"finding/{x["id"]}")}">#{x["id"]} {e(json.loads(x["data"]).get("title"))}</a>'
@@ -420,7 +431,7 @@ def page_finding(fid: int) -> str | None:
     dossier_html = f"<h2>Dossier</h2><dl>{dossier_html}</dl>" if dossier_html else ""
     for key, label in (("need", "People with the need"), ("payment", "Payment"), ("gap", "Gaps in existing options"),
                        ("against", "Evidence against")):
-        items = "".join(f'<li class="verified"><blockquote>{e(q["quote"])}</blockquote><div class="small">'
+        items = "".join(f'<li class="verified">{quote_html(q["quote"], english)}<div class="small">'
                         f'{"verified" + how(q["url"]) + " · " if how(q["url"]) else ""}{safe_link(q["url"], q["url"])}</div></li>'
                         for q in dossier if q["verdict"] == key)
         if items:
@@ -435,7 +446,7 @@ def page_finding(fid: int) -> str | None:
 <h2>{'First evidence' if dossier else 'Evidence'} <span class="muted">· {r['quotes_verified']} of {r['quotes_total']} quotes verified</span></h2>
 <ul class="quotes">{quotes or '<li class="muted">No quotes.</li>'}</ul>
 <h2>Lineage</h2><dl><dt>Builds on</dt><dd>{link_list(parents)}</dd><dt>Led to</dt><dd>{link_list(children)}</dd></dl>
-{f'<h2>Worker brief <span class="muted">· {e(brief["kind"])}</span></h2><p class="small">{e(brief["brief"])}</p>' if brief else ''}
+{f'<h2>Worker brief <span class="muted">· {e(brief["kind"])}</span></h2><p class="small">{e(english.get(brief["brief"]) or brief["brief"])}</p>' if brief else ''}
 </section>"""
     return layout(d.get("title") or "Finding", body, "dashboard")
 

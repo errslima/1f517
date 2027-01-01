@@ -14,6 +14,9 @@ Each generation:
   5. Reshaping: when an idea comes to rest, Opus rewrites it around the gap its evidence does show, retires
      it, or keeps it as it is. A rewritten idea is judged like a new one.
 
+Evidence may be in any language; everything else is in English. Before judging, a Haiku call puts findings that a
+worker wrote in another language into English; between generations it translates the quotes for the admin pages.
+
 State lives in SQLite, so the loop resumes where it stopped, e.g. after a usage-limit pause.
 
 Usage:
@@ -98,6 +101,8 @@ SEARCH_CHECK_SECONDS = 300 # how long a check of the search service stays valid
 SEARCH_RECHECK_SECONDS = 600  # the same, once it has stopped answering
 BACKUP_REST = 3            # with Claude's own search a generation uses about 3 times more of the plan: rest longer too
 IMPROVEMENT = 0.2          # a smaller rise is noise, not progress
+TRANSLATE_TEXTS, TRANSLATE_CHARS = 40, 8000  # size of one translation call
+IDEA_TEXTS = ("title", "customer", "pain", "current_workaround", "willingness_to_pay", "service_idea")
 
 # What the loop is doing right now, for the dashboard.
 STATE: dict = {"phase": "starting", "detail": "", "since": None, "until": None}
@@ -109,6 +114,7 @@ JUDGE_SYSTEM = (ROOT / "prompts" / "judge.md").read_text().replace("{{rubric}}",
 RESHAPE_SYSTEM = (ROOT / "prompts" / "reshape.md").read_text()
 DOSSIER_SYSTEM = (ROOT / "prompts" / "dossier.md").read_text().replace("{{rubric}}", RUBRIC)
 PLAN_SYSTEM = (ROOT / "prompts" / "plan.md").read_text()
+TRANSLATE_SYSTEM = (ROOT / "prompts" / "translate.md").read_text()
 
 
 def log(msg: str) -> None:
@@ -142,6 +148,7 @@ CREATE TABLE IF NOT EXISTS evidence (
   id INTEGER PRIMARY KEY, idea INTEGER NOT NULL, source_finding INTEGER, brief_id INTEGER, generation INTEGER,
   url TEXT, quote TEXT, shows TEXT, verdict TEXT NOT NULL DEFAULT 'new', UNIQUE (idea, url, quote)
 );
+CREATE TABLE IF NOT EXISTS translations (text TEXT PRIMARY KEY, english TEXT);  -- english is NULL if the text is in English
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS calls (
   id INTEGER PRIMARY KEY, at TEXT, role TEXT, model TEXT, ok INTEGER, seconds REAL, turns INTEGER,
@@ -165,7 +172,8 @@ _MIGRATIONS = {
     # dossier: JSON {missing, payment, competitors}; peak: best score so far; stalled: rounds without a new
     # peak; reviewed_gen: last generation whose round was counted; history: JSON [[generation, score], ...]
     "findings": ["industry TEXT", "customer_type TEXT", "region TEXT", "merged_into INTEGER", "dossier TEXT",
-                 "peak REAL", "stalled INTEGER NOT NULL DEFAULT 0", "reviewed_gen INTEGER", "history TEXT", "reshape TEXT"],
+                 "peak REAL", "stalled INTEGER NOT NULL DEFAULT 0", "reviewed_gen INTEGER", "history TEXT", "reshape TEXT",
+                 "english INTEGER NOT NULL DEFAULT 0"],  # 1: its texts were checked and are in English
     "generations": ["top_score REAL", "top10 REAL"],
 }
 # Finding status: new, requeue (to be judged again), elite (an idea in the pool), merged (its evidence went to the
@@ -664,6 +672,163 @@ def run_briefs(conn, generation: int) -> None:
         raise auth_failed
     if limit_hit:
         raise limit_hit
+
+
+# --- translation -----------------------------------------------------------------------------------
+
+def translations(conn, texts) -> dict[str, str | None]:
+    """The English version of each text that has been looked at; None if it was English already."""
+    texts, out = list(dict.fromkeys(texts)), {}
+    for i in range(0, len(texts), 500):
+        part = texts[i:i + 500]
+        out.update(conn.execute(f"SELECT text, english FROM translations WHERE text IN ({','.join('?' * len(part))})", part).fetchall())
+    return out
+
+
+def idea_texts(rows) -> list[list[tuple]]:
+    """The texts of findings that were not checked yet, one group per finding: (finding, field, text)."""
+    groups = []
+    for r in rows:
+        data = json.loads(r["data"])
+        groups.append([(r["id"], key, str(data[key])) for key in IDEA_TEXTS if data.get(key)])
+    return [g for g in groups if g]
+
+
+def untranslated(conn) -> list[list[tuple]]:
+    """Everything the pages show that still has to be checked or translated, the ideas in the pool first. Texts in one
+    group belong in one call. Quotes and briefs have no finding or field: (None, None, text). Rejected findings that no
+    idea links to are left out."""
+    known = {r[0] for r in conn.execute("SELECT text FROM translations")}
+    evidence: dict[int, list[str]] = {}
+    for r in conn.execute(f"SELECT idea, quote FROM evidence WHERE verdict IN ({','.join('?' * len(IN_DOSSIER))}) ORDER BY id", IN_DOSSIER):
+        evidence.setdefault(r["idea"], []).append(r["quote"])
+    groups: list[list[tuple]] = []
+    for r in conn.execute("SELECT f.id, f.data, f.english, f.verification, b.kind, b.brief FROM findings f"
+                          " LEFT JOIN briefs b ON b.id=f.brief_id WHERE f.status NOT IN ('dropped', 'merged')"
+                          " OR COALESCE(f.parents, '[]') != '[]' OR f.id IN (SELECT p.value FROM findings c, json_each(c.parents) p)"
+                          " ORDER BY f.status='elite' DESC, f.id DESC").fetchall():
+        if not r["english"]:
+            groups += idea_texts([r])
+        texts = [q["quote"] for q in json.loads(r["verification"] or "[]")] + evidence.get(r["id"], [])
+        if r["kind"] in ("develop", "mutate"):  # the other briefs are written by code, in English
+            texts.append(r["brief"])
+        for text in texts:
+            if text and text not in known:
+                known.add(text)
+                groups.append([(None, None, text)])
+    return groups
+
+
+# Common words, to notice text in another language that the model took for English. Words that exist in both are left out.
+ENGLISH_WORDS = frozenset("the of and to for with that who they is are in on from not no their have has or by it as this be at but an can".split())
+FOREIGN_WORDS = frozenset(
+    "de het een van voor niet zijn dat te ik je wij en der das und für mit nicht ist ein eine ich den zu auf le la les des une et "
+    "pour pas est que qui dans du el los las para con por una un se il che non sono è da do não os um uma com mais al y tras".split())
+
+
+def looks_foreign(text: str) -> bool:
+    words = re.findall(r"[^\W\d_]+", text.lower())
+    return sum(w in FOREIGN_WORDS for w in words) > sum(w in ENGLISH_WORDS for w in words)
+
+
+def ask_translation(conn, items: list[tuple], note: str = "") -> dict[int, str | None]:
+    prompt = json.dumps([{"id": i, **({"field": field} if field else {}), "text": text}
+                         for i, (_, field, text) in enumerate(items, 1)], ensure_ascii=False, indent=1)
+    reply = run_claude(conn, "translate", WORKER_MODEL, TRANSLATE_SYSTEM, f"## Texts ({len(items)})\n{note}{prompt}", max_turns=1)
+    try:
+        results = extract_json(reply).get("results")
+    except ValueError as e:
+        raise ClaudeError(f"translation was not JSON: {e}") from None
+    out: dict[int, str | None] = {}
+    for r in results if isinstance(results, list) else []:
+        if isinstance(r, dict) and isinstance(r.get("id"), int) and 1 <= r["id"] <= len(items) and "english" in r:
+            english = r["english"].strip() if isinstance(r["english"], str) else None
+            out[r["id"] - 1] = None if english == items[r["id"] - 1][2].strip() else english or None
+    return out
+
+
+def translate_batch(items: list[tuple]) -> dict[int, str | None]:
+    """Runs in a thread: one call for a list of texts. Returns the English version by position, None where the text is
+    English already. Texts the model left out are missing, and get another turn later."""
+    conn = db()
+    try:
+        out = ask_translation(conn, items)
+        doubtful = [i for i, english in out.items() if english is None and looks_foreign(items[i][2])]
+        if doubtful:
+            again = ask_translation(conn, [items[i] for i in doubtful],
+                                    "These texts seem to be in another language. Give null only if one really is English.\n")
+            out.update({doubtful[i]: english for i, english in again.items()})
+        return out
+    finally:
+        conn.close()
+
+
+def store_translations(conn, items: list[tuple], results: dict[int, str | None]) -> None:
+    """Quotes and briefs keep their own words, with the English beside them. The texts of a finding are replaced, so that
+    every later step works in English; their original words stay in `translations`."""
+    by_finding: dict[int, dict[str, str | None]] = {}
+    with conn:
+        for i, (finding, key, text) in enumerate(items):
+            if i not in results:
+                if finding:
+                    by_finding.setdefault(finding, {})[""] = None  # incomplete: ask again next time
+                continue
+            if finding:
+                by_finding.setdefault(finding, {})[key] = results[i]
+            if not finding or results[i]:
+                conn.execute("INSERT OR REPLACE INTO translations (text, english) VALUES (?, ?)", (text, results[i]))
+        for finding, texts in by_finding.items():
+            data = json.loads(conn.execute("SELECT data FROM findings WHERE id=?", (finding,)).fetchone()[0])
+            data.update({key: english for key, english in texts.items() if english})
+            conn.execute("UPDATE findings SET data=?, english=? WHERE id=?",
+                         (json.dumps(data, ensure_ascii=False), int("" not in texts), finding))
+
+
+def into_english(conn, groups: list[list[tuple]], stop=lambda: False) -> int:
+    """Translate these texts, several calls at a time, until they are done or `stop()` says so. Returns how many were done."""
+    batches: list[list[tuple]] = []
+    for group in groups:
+        size = sum(len(text) for _, _, text in group)
+        if not batches or len(batches[-1]) + len(group) > TRANSLATE_TEXTS or sum(len(t[2]) for t in batches[-1]) + size > TRANSLATE_CHARS:
+            batches.append([])
+        batches[-1] += group
+    concurrency = max(1, int(get_settings(conn)["concurrency"]))
+    waiting, running, done, failures, stopped_by = iter(batches), {}, 0, 0, None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
+        while True:
+            while len(running) < concurrency and not stopped_by and failures < 5 and not stop():
+                items = next(waiting, None)
+                if items is None:
+                    break
+                running[pool.submit(translate_batch, items)] = items
+            if not running:
+                break
+            for fut in concurrent.futures.wait(running, return_when=concurrent.futures.FIRST_COMPLETED).done:
+                items = running.pop(fut)
+                try:
+                    results = fut.result()
+                except (UsageLimit, ClaudeAuthError) as e:
+                    stopped_by = stopped_by or e
+                except ClaudeError as e:
+                    failures += 1
+                    log(f"  translating {len(items)} texts failed, they get another turn later: {e}")
+                else:
+                    store_translations(conn, items, results)
+                    done += len(results)
+                    failures = 0  # only a row of failures means that it is no use going on
+    if stopped_by:
+        raise stopped_by
+    return done
+
+
+def translate_new(conn, generation: int) -> None:
+    """Before judging: findings that a worker wrote in another language into English. Their quotes follow in the rest."""
+    groups = idea_texts(conn.execute("SELECT id, data FROM findings WHERE generation=? AND status='new' AND english=0",
+                                     (generation,)))
+    if groups:
+        n = sum(map(len, groups))
+        set_state("translating", f"generation {generation}: {n} texts")
+        log(f"gen {generation}: {into_english(conn, groups)} of {n} texts checked for English or translated")
 
 
 # --- planning ------------------------------------------------------------------------------------
@@ -1178,6 +1343,7 @@ def run_generation(conn) -> None:
     if not conn.execute("SELECT 1 FROM briefs WHERE generation = ?", (gen,)).fetchone():
         plan_generation(conn, gen)
     run_briefs(conn, gen)
+    translate_new(conn, gen)
     judge_generation(conn, gen)
     review_dossiers(conn, gen)
     if reshape_ideas(conn, gen):
@@ -1212,8 +1378,11 @@ def write_digest(conn) -> None:
                 lines.append(f"- **{label}:** {json.loads(r['dossier'])[key]}")
         filed = [(e["verdict"], e["quote"], e["url"]) for e in dossier_rows(conn, r["id"])] or [
             ("need", e["quote"], e["url"]) for e in json.loads(r["verification"] or "[]") if e["status"] == "verified"]
+        english = translations(conn, [quote for _, quote, _ in filed])
         for kind, quote, link in filed:
             lines.append(f"  - {kind}: “{quote}” — {link}")
+            if english.get(quote):
+                lines.append(f"    - in English: “{english[quote]}”")
         lines.append("")
     (DATA / "digest.md").write_text("\n".join(lines))
 
@@ -1252,6 +1421,23 @@ def rest_left(conn) -> float:
     return max(0.0, (due - dt.datetime.now(dt.timezone.utc)).total_seconds())
 
 
+def rest(conn, seconds: float, why: str = "") -> None:
+    """The pause between two generations. Texts that are not in English yet are translated in the meantime."""
+    ends, until = time.monotonic() + seconds, dt.datetime.now().astimezone() + dt.timedelta(seconds=seconds)
+    try:
+        groups = untranslated(conn)
+        if groups:
+            n = sum(map(len, groups))
+            set_state("resting", f"between generations{why}; translating {n} earlier texts meanwhile", until=until)
+            done = into_english(conn, groups, stop=lambda: WAKE.is_set() or time.monotonic() > ends)
+            log(f"{done} of {n} earlier texts checked for English or translated")
+            write_digest(conn)
+    except (UsageLimit, ClaudeError) as e:
+        log(f"translating stopped, it goes on after the next generation: {e}")
+    set_state("resting", f"between generations{why}", until=until)
+    wait(ends - time.monotonic())
+
+
 def loop(once: bool = False) -> None:
     conn = db()
     requeue_earlier_ideas(conn)
@@ -1259,9 +1445,8 @@ def loop(once: bool = False) -> None:
     log(f"evolver loop starting: workers={WORKER_MODEL}, steer={STEER_MODEL}, search service "
         + ("with a key" if (DATA / SEARCH_KEY).exists() else "without a key"))
     left = 0.0 if once else rest_left(conn)
-    if left:
-        set_state("resting", "between generations", until=dt.datetime.now().astimezone() + dt.timedelta(seconds=left))
-        wait(left)
+    if left and claude_auth.load_token(DATA) and not get_settings(conn)["paused"]:
+        rest(conn, left)
     while True:
         settings = get_settings(conn)
         if settings["paused"] and not once:
@@ -1299,11 +1484,8 @@ def loop(once: bool = False) -> None:
             continue
         if once:
             return
-        rest = rest_seconds(conn)
-        set_state("resting", "between generations" + (", longer than usual to save your plan's limits while Keenable "
-                                                      "does not answer" if SERVICE["problem"] else ""),
-                  until=dt.datetime.now().astimezone() + dt.timedelta(seconds=rest))
-        wait(rest)
+        rest(conn, rest_seconds(conn), ", longer than usual to save your plan's limits while Keenable does not answer"
+             if SERVICE["problem"] else "")
 
 
 def cmd_serve() -> None:

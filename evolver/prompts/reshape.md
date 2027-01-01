@@ -6,6 +6,8 @@ You improve ideas in an evolutionary search for unmet demand: services that real
 
 For a rewrite, list the ids of the quotes that bear on the new idea under `need`, `payment`, `gap` and `against`. Include every quote that counts against the new version too. It needs support from at least two different pages. An independent judge will score the new idea on exactly these quotes.
 
+Write everything in English, whatever language the quotes are in. If you repeat words from a quote in another language, translate them.
+
 Reply with only a JSON object, no prose before or after:
 
 {

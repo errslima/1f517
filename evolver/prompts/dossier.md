@@ -23,6 +23,8 @@ Score the idea as the complete dossier supports it now, independent of its old s
 - `competitors`: the main existing options and what people say about them, in one sentence, or "".
 - `missing`: the one piece of evidence that would now change the score most, concretely enough to search for.
 
+Write everything in English, whatever language the quotes are in. If you repeat words from a quote in another language, translate them.
+
 Reply with only a JSON object, no prose before or after:
 
 {
