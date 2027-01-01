@@ -390,6 +390,21 @@ class Lifecycle(Record):
         x.archive_draft(self.conn, self.trial(start=False))
         self.assertRefused("has started", x.archive_draft, self.conn, self.trial())
 
+    def test_a_plan_takes_another_version_only_when_told(self):
+        first = self.offer()
+        offer = x.version(self.conn, first)["offer_id"]
+        self.trial(first)
+        plan = self.trial(first, start=False)
+        second = x.save_offer(self.conn, self.rid(), {**self.TERMS, "fee_cents": 70000}, offer)
+        self.assertEqual(x.experiment(self.conn, plan)["version_id"], first)
+        self.assertRefused("another offer", x.take_version, self.conn, plan, self.offer(title="Another"))
+        self.assertRefused("no version of an offer", x.take_version, self.conn, plan, 99)
+        self.assertRefused("keeps the version", x.take_version, self.conn, 1, second)
+        for version in (second, second, first, second):  # back again is fine too
+            x.take_version(self.conn, plan, version)
+            self.assertEqual(x.experiment(self.conn, plan)["version_id"], version)
+        self.assertEqual(x.experiment(self.conn, plan)["question"], self.PLAN["question"])  # the plan itself stays
+
 
 class People(Record):
     def test_how_far_everyone_came(self):
