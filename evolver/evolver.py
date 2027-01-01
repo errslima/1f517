@@ -202,7 +202,8 @@ _MIGRATIONS = {
                  # personal.py: how well it suits the person, for which version of their profile; their vote; the test plan
                  "fit REAL", "fit_reason TEXT", "fit_key TEXT", "vote INTEGER", "vote_note TEXT", "voted_at TEXT",
                  "plan TEXT", "plan_at TEXT"],
-    "evidence": ["year INTEGER"],  # when the quote was written; 0: nothing on the page tells, NULL: not looked at yet
+    "evidence": ["year INTEGER",  # when the quote was written; 0: nothing on the page tells, NULL: not looked at yet
+                 "matched TEXT"],  # where the quote was found: page, or search_excerpt (the text of a search result); NULL: not recorded
     "generations": ["top_score REAL", "top10 REAL", "top10_you REAL"],  # top10_you: with the fit taken into account
 }
 # Finding status: new, requeue (to be judged again), elite (an idea in the pool), merged (its evidence went to the
@@ -444,7 +445,8 @@ def verify_evidence(evidence: list[dict], page_cache: dict, limit: int = 6, seen
 
     Some sites, such as Reddit, cannot be opened from here. For those the text that came with the worker's search
     results decides (`seen`). It joins separate passages of the page, so the quote must lie within one paragraph.
-    A verified quote gets the `year` it was written, or 0 if nothing tells."""
+    A verified quote gets the `year` it was written, or 0 if nothing tells, and `matched`: whether it was found on the
+    page or in a search_excerpt."""
     checked = []
     for item in evidence[:limit]:
         url, quote = str(item.get("url", "")).strip(), str(item.get("quote", "")).strip()
@@ -463,7 +465,8 @@ def verify_evidence(evidence: list[dict], page_cache: dict, limit: int = 6, seen
                 found = any(_on_page(squashed, _squash(paragraph)) for paragraph in shown)
             status = "verified" if found else "unreachable" if page is None and not shown else "unverified"
             if found:
-                written = {"year": dates.year_written(url, quote, page and page[1], published) or 0}
+                written = {"year": dates.year_written(url, quote, page and page[1], published) or 0,
+                           "matched": "search_excerpt" if page is None else "page"}
         checked.append({"url": url, "quote": quote, "status": status, **written})
     return checked
 
@@ -487,7 +490,7 @@ def compact_finding(row: sqlite3.Row, with_quotes: bool = False) -> dict:
     if row["industry"]:
         out["cell"] = {"industry": row["industry"], "customer": row["customer_type"], "region": row["region"]}
     if with_quotes:
-        out["evidence"] = [{k: v for k, v in e.items() if k != "year" or v} for e in json.loads(row["verification"] or "[]")]
+        out["evidence"] = [{k: v for k, v in e.items() if k != "matched" and (k != "year" or v)} for e in json.loads(row["verification"] or "[]")]
     else:
         out["sources"] = [e["url"] for e in json.loads(row["verification"] or "[]")]
     return out
@@ -707,7 +710,7 @@ def run_worker(prompt: str, hn: bool = True, parents: list[int] | None = None, b
     for item, checked in zip(offered, verify_evidence(offered, page_cache, limit=12, seen=seen)):
         if checked["status"] == "verified":
             idea = item.get("idea") if item.get("idea") in parents else parents[0]
-            for_ideas.append((idea, checked["url"], checked["quote"], str(item.get("shows") or "")[:20], checked["year"]))
+            for_ideas.append((idea, checked["url"], checked["quote"], str(item.get("shows") or "")[:20], checked["year"], checked["matched"]))
     return reply, findings, for_ideas
 
 
@@ -763,9 +766,9 @@ def run_briefs(conn, generation: int) -> None:
                      sum(c["status"] == "verified" for c in checked), json.dumps(checked, ensure_ascii=False),
                      now_iso()),
                 )
-            conn.executemany("INSERT OR IGNORE INTO evidence (idea, brief_id, generation, url, quote, shows, year)"
-                             " VALUES (?,?,?,?,?,?,?)", [(idea, brief["id"], generation, url, quote, shows, year)
-                                                         for idea, url, quote, shows, year in for_ideas])
+            conn.executemany("INSERT OR IGNORE INTO evidence (idea, brief_id, generation, url, quote, shows, year, matched)"
+                             " VALUES (?,?,?,?,?,?,?,?)", [(idea, brief["id"], generation, url, quote, shows, year, matched)
+                                                           for idea, url, quote, shows, year, matched in for_ideas])
             conn.execute("UPDATE briefs SET status='done', notes=?, finished_at=? WHERE id=?",
                          (str(reply.get("notes") or "")[:1000], now_iso(), brief["id"]))
             conn.commit()
@@ -1311,12 +1314,12 @@ def collect_evidence(conn) -> None:
     merged = dict(conn.execute("SELECT id, merged_into FROM findings WHERE merged_into IS NOT NULL").fetchall())
 
     def quotes(row):
-        return [(e["url"], e["quote"], e.get("year")) for e in json.loads(row["verification"] or "[]") if e["status"] == "verified"]
+        return [(e["url"], e["quote"], e.get("year"), e.get("matched")) for e in json.loads(row["verification"] or "[]") if e["status"] == "verified"]
 
     with conn:
         for idea in ideas.values():
-            conn.executemany("INSERT OR IGNORE INTO evidence (idea, source_finding, generation, url, quote, year, verdict)"
-                             " VALUES (?,?,?,?,?,?,'need')",
+            conn.executemany("INSERT OR IGNORE INTO evidence (idea, source_finding, generation, url, quote, year, matched, verdict)"
+                             " VALUES (?,?,?,?,?,?,?,'need')",
                              [(idea["id"], idea["id"], idea["generation"], *quote) for quote in quotes(idea)])
         # best sources first, so that a cut in weigh_queue keeps the most promising quotes
         for row in conn.execute("SELECT * FROM findings WHERE status NOT IN ('new', 'requeue') AND quotes_verified > 0"
@@ -1324,8 +1327,8 @@ def collect_evidence(conn) -> None:
             built_on = {merged.get(p, p) for p in json.loads(row["parents"] or "[]")}
             targets = ({row["merged_into"]} | built_on) & ideas.keys() - {row["id"]}
             for idea in targets:
-                conn.executemany("INSERT OR IGNORE INTO evidence (idea, source_finding, brief_id, generation, url, quote, year)"
-                                 " VALUES (?,?,?,?,?,?,?)",
+                conn.executemany("INSERT OR IGNORE INTO evidence (idea, source_finding, brief_id, generation, url, quote, year, matched)"
+                                 " VALUES (?,?,?,?,?,?,?,?)",
                                  [(idea, row["id"], row["brief_id"], row["generation"], *quote) for quote in quotes(row)])
 
 
@@ -1490,14 +1493,14 @@ def apply_reshape(conn, row, result: dict, generation: int) -> str:
         conn.execute("UPDATE findings SET reshape='kept' WHERE id=?", (row["id"],))
         return "kept"
     quotes = [{"url": e["url"], "quote": e["quote"], "status": "verified", "as": verdict,
-               **({} if e["year"] is None else {"year": e["year"]})} for verdict, e in carried]
+               **{k: e[k] for k in ("year", "matched") if e[k] is not None}} for verdict, e in carried]
     new_id = conn.execute(
         "INSERT INTO findings (generation, parents, data, quotes_total, quotes_verified, verification, created_at)"
         " VALUES (?,?,?,?,?,?,?)", (generation, json.dumps([row["id"]]), json.dumps(fields, ensure_ascii=False),
                                     len(quotes), len(quotes), json.dumps(quotes, ensure_ascii=False), now_iso())).lastrowid
-    conn.executemany("INSERT OR IGNORE INTO evidence (idea, source_finding, brief_id, generation, url, quote, shows, year, verdict)"
-                     " VALUES (?,?,?,?,?,?,?,?,?)", [(new_id, e["source_finding"], e["brief_id"], e["generation"], e["url"],
-                                                      e["quote"], e["shows"], e["year"], verdict) for verdict, e in carried])
+    conn.executemany("INSERT OR IGNORE INTO evidence (idea, source_finding, brief_id, generation, url, quote, shows, year, matched, verdict)"
+                     " VALUES (?,?,?,?,?,?,?,?,?,?)", [(new_id, e["source_finding"], e["brief_id"], e["generation"], e["url"],
+                                                        e["quote"], e["shows"], e["year"], e["matched"], verdict) for verdict, e in carried])
     conn.execute("UPDATE findings SET reshape=? WHERE id=?", (str(new_id), row["id"]))
     return "rewritten"
 

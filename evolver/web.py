@@ -537,7 +537,6 @@ def vote_card(r) -> str:
 def page_finding(fid: int, message: str = "", error: str = "") -> str | None:
     import evolver
     import personal
-    import webtools
     conn = evolver.db()
     try:
         r = conn.execute("SELECT * FROM findings WHERE id=?", (fid,)).fetchone()
@@ -565,11 +564,12 @@ def page_finding(fid: int, message: str = "", error: str = "") -> str | None:
         fields += f"<dt>Suits you</dt><dd>{score_badge(r['fit'], 7.5, 5)} {e(r['fit_reason'])}</dd>"
     years = {(q["url"], q["quote"]): q["year"] for q in dossier}
 
-    def how(link):
-        return " in the search result" if webtools.is_unreadable(webtools.host_of(link)) else ""
+    def how(q):
+        return {"page": "found on the page", "search_excerpt": "found in the text of a search result"}.get(
+            dict(q).get("matched"), "verified; where it was found was not recorded")
     quotes = "".join(
         f'<li class="{e(q["status"])}">{quote_html(q["quote"], english)}'
-        f'<div class="small">{"✓ verified" + how(q["url"]) if q["status"] == "verified" else "✗ " + e(q["status"])} · '
+        f'<div class="small">{"✓ " + how(q) if q["status"] == "verified" else "✗ " + e(q["status"])} · '
         f'{year_html(years.get((q["url"], q["quote"])) or q.get("year"))}{safe_link(q["url"], q["url"])}</div></li>'
         for q in first_quotes)
 
@@ -595,7 +595,7 @@ def page_finding(fid: int, message: str = "", error: str = "") -> str | None:
     for key, label in (("need", "People with the need"), ("payment", "Payment"), ("gap", "Gaps in existing options"),
                        ("against", "Evidence against")):
         items = "".join(f'<li class="verified">{quote_html(q["quote"], english)}<div class="small">'
-                        f'{"verified" + how(q["url"]) + " · " if how(q["url"]) else ""}{year_html(q["year"])}{safe_link(q["url"], q["url"])}</div></li>'
+                        f'✓ {how(q)} · {year_html(q["year"])}{safe_link(q["url"], q["url"])}</div></li>'
                         for q in dossier if q["verdict"] == key)
         if items:
             dossier_html += f'<h3>{label}</h3><ul class="quotes">{items}</ul>'
