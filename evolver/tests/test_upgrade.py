@@ -126,6 +126,17 @@ class Migration(Case):
             self.conn.execute("SELECT later FROM calls")
             self.assertEqual(self.one("SELECT COUNT(*) FROM sqlite_master WHERE name='calls_later'"), 1)
 
+    def test_a_statement_without_a_semicolon_is_not_skipped(self):
+        fine = "CREATE INDEX IF NOT EXISTS calls_a ON calls (at);\n"
+        for name in ("SCHEMA", "INDEXES"):
+            for rest in ("CREATE INDEX IF NOT EXISTS calls_b ON calls (ok)", "CREATE INDEX IF NOT EXISTS calls_b ON calls (ok) -- why;"):
+                with self.subTest(name=name, rest=rest), mock.patch.object(evolver, name, getattr(evolver, name) + fine + rest):
+                    with self.assertRaisesRegex(evolver.SchemaError, "no semicolon.*calls_b"):
+                        evolver.db()
+            with mock.patch.object(evolver, name, getattr(evolver, name) + "\n-- only a remark; no statement\n\n"):
+                evolver.db().close()
+        self.assertEqual(self.one("SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'calls_%'"), 0)
+
     def test_every_page_only_looks_at_the_version(self):
         with mock.patch.object(evolver, "_migrate") as migrate:
             evolver.db().close()

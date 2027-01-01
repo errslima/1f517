@@ -240,6 +240,9 @@ def _statements(script: str):
         if sqlite3.complete_statement(part):
             yield part
             part = ""
+    rest = re.sub(r"--.*", "", part).strip()
+    if rest:  # it would be skipped, and the version number would say that all is well
+        raise sqlite3.ProgrammingError(f"no semicolon after “{rest[:80]}”")
 
 
 def _migrate(conn) -> None:
