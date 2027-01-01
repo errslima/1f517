@@ -10,7 +10,8 @@ Each generation:
   3. Opus judges the findings in batches, scores them and places each in the grid. The pool keeps up to
      three different ideas per industry × customer cell (MAP-Elites), so many niches survive side by side.
   4. Dossiers: every idea in the pool collects the verified evidence its follow-ups found, for and against.
-     Opus files the new evidence and scores the whole dossier again. Every idea gets one follow-up before any idea
+     Haiku sorts each new quote: who is speaking, and whether it shows a price, a budget or a purchase (evidence.py).
+     Opus files the new evidence and scores the whole dossier again; what could rule an idea out goes first. Every idea gets one follow-up before any idea
      gets a second; an idea whose score did not improve rests.
   5. Reshaping: when a weak idea comes to rest, Opus rewrites it around the gap its evidence does show, retires
      it, or keeps it as it is. A rewritten idea is judged like a new one.

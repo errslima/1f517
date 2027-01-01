@@ -354,9 +354,26 @@ def plan_state(r) -> str:
     return "Test plan ready" if plan else "Opus is writing a test plan now" if r["id"] in personal.WRITING else "A test plan is on its way"
 
 
+def backlog_html(waits: dict) -> str:
+    """What still has to happen to the evidence (evidence.backlog); empty if nothing waits."""
+    parts = [f"{n:,} {one if n == 1 else many}" for n, one, many in (
+        (waits["new"], "new quote to sort", "new quotes to sort"), (waits["older"], "earlier quote to sort", "earlier quotes to sort"),
+        (waits["reviews"], "idea first in line for a review", "ideas first in line for a review"), (waits["held"], "idea on hold", "ideas on hold")) if n]
+    return f'<div class="muted">Evidence: {" · ".join(parts)}</div>' if parts else ""
+
+
+def scale_mark(g, older) -> str:
+    """A row under the first generation that was scored on a new scale, `older` being the one before it."""
+    if older is None or (g["rubric"] or 1) == (older["rubric"] or 1):
+        return ""
+    return (f'<tr class="mark"><td colspan="10"><div>New scale from generation {g["id"]}: a price someone asks no longer counts as proof that anyone pays. '
+            "Don't compare averages above this line with those below it. Ideas move to the new scale at their next review, so the average can drop for a while.</div></td></tr>")
+
+
 def page_dashboard(message: str = "", error: str = "", kept=None) -> str:
     """The tests that are going on come first, then the state of the search. `kept`: a form that was refused."""
     import claude_auth
+    import evidence
     import evolver
     import grid as gridlib
     import personal
@@ -383,7 +400,7 @@ def page_dashboard(message: str = "", error: str = "", kept=None) -> str:
                               (day_ago,)).fetchone()[0]
         assessment = conn.execute("SELECT id, assessment FROM generations WHERE assessment IS NOT NULL"
                                   " ORDER BY id DESC LIMIT 1").fetchone()
-        counts = evidence_counts(conn)
+        counts, waits = evidence_counts(conn), evidence.backlog(conn)
         gens = conn.execute("""
             SELECT g.*, (SELECT COUNT(*) FROM briefs b WHERE b.generation=g.id) AS briefs,
                    (SELECT COUNT(*) FROM briefs b WHERE b.generation=g.id AND b.status='failed') AS failed,
@@ -411,7 +428,7 @@ def page_dashboard(message: str = "", error: str = "", kept=None) -> str:
 <div><span class="label">Now</span><strong>{e(st['phase'])}</strong> {e(st.get('detail') or '')}{until}{login_note}</div>
 <div class="muted">since {when(st.get('since'))} · Claude {'linked' if linked else 'not linked'} ·
 searching with {"Claude's own search, because Keenable does not answer" if evolver.SERVICE['problem'] else 'Keenable'} ·
-{settings['briefs_per_gen']} workers per generation, {pause:.0f} min between generations{still}</div></section>"""
+{settings['briefs_per_gen']} workers per generation, {pause:.0f} min between generations{still}</div>{backlog_html(waits)}</section>"""
     invite = "" if personal.about(settings) else f"""<section class="card invite"><strong>Who would run these services?</strong>
 Write a few lines about yourself. Evolver then shows how well each idea suits you, stops researching the ones that don't,
 and looks for ideas you could start. <a href="{url('settings')}#about">Fill in “About you” →</a></section>"""
@@ -442,12 +459,12 @@ and looks for ideas you could start. <a href="{url('settings')}#about">Fill in �
 
     if gens:
         rows = []
-        for g in gens:
+        for g, older in zip(gens, [*gens[1:], None]):
             state = "done" if g["finished_at"] else "running"
             rows.append(f"""<tr><td class="num">{g['id']}</td><td>{when(g['started_at'])}</td><td>{state}</td>
 <td class="num">{g['briefs']}{f' <span class="muted">({g["failed"]} failed)</span>' if g['failed'] else ''}</td>
 <td class="num">{g['found']}</td><td class="num">{g['verified']}</td><td class="num">{g['kept']}</td><td class="num">{g['merged']}</td>
-<td class="num">{f"{g['top10']:.2f}" if g['top10'] is not None else '–'}{f'<div class="small muted">{g["top10_you"]:.2f} for you</div>' if g['top10_you'] is not None else ''}</td><td class="small">{e((g['assessment'] or '')[:220])}{'…' if g['assessment'] and len(g['assessment']) > 220 else ''}</td></tr>""")
+<td class="num">{f"{g['top10']:.2f}" if g['top10'] is not None else '–'}{f'<div class="small muted">{g["top10_you"]:.2f} for you</div>' if g['top10_you'] is not None else ''}</td><td class="small">{e((g['assessment'] or '')[:220])}{'…' if g['assessment'] and len(g['assessment']) > 220 else ''}</td></tr>{scale_mark(g, older)}""")
         gen_html = ('<div class="wide"><table><thead><tr><th>Gen</th><th>Started</th><th></th><th>Workers</th><th>Findings</th>'
                     '<th>Verified</th><th>In pool</th><th>Merged</th><th>Top 10 average</th><th>Assessment</th></tr></thead>'
                     f'<tbody>{"".join(rows)}</tbody></table></div>')

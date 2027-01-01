@@ -2,6 +2,7 @@
 
 import datetime as dt
 import json
+import re
 import unittest
 from unittest import mock
 
@@ -783,6 +784,39 @@ class Backfill(EvidenceCase):
                 evidence.sort_waiting(self.conn, 10)
         self.assertEqual(len(calls), 3)
         self.assertEqual([(self.row(q)["triage"], self.row(q)["verdict"]) for q in quotes], [("failed", "need")] * 2)
+
+
+class Dashboard(EvidenceCase):
+    def test_it_says_what_still_waits(self):
+        with Site() as site:
+            self.assertNotIn("Evidence:", site.get("/").text)
+            idea = self.idea(hold=json.dumps({"why": "It is free.", "quotes": [], "by": "review", "since": evolver.now_iso()}))
+            self.quote(idea, JOB, triage="pending")
+            self.assertIn("Evidence: 1 new quote to sort · 1 idea on hold<", site.get("/").text)
+            with self.conn:
+                self.conn.executemany("INSERT INTO evidence (idea, url, quote, verdict) VALUES (?, 'https://forum.example/a', ?, 'need')",
+                                      [(idea, f"Number {n}") for n in range(1200)])
+            self.quote(self.idea("Another"), SELLER, triage="done", suggests="payment", kind="purchase")
+            self.assertIn("Evidence: 1 new quote to sort · 1,200 earlier quotes to sort · 1 idea first in line for a review · 1 idea on hold<", site.get("/").text)
+
+    def test_a_new_scale_is_marked_once(self):
+        def rows(*scales):
+            with self.conn:
+                self.conn.execute("DELETE FROM generations")
+                self.conn.executemany("INSERT INTO generations (id, started_at, finished_at, top10, rubric) VALUES (?, '2027-01-01', '2027-01-01', 6, ?)", enumerate(scales, 1))
+            with Site() as site:
+                return [int(n) for n in re.findall(r"New scale from generation (\d+)", site.get("/").text)]
+        self.assertEqual(rows(None, None), [])  # all from before scales were numbered
+        self.assertEqual(rows(None, None, 2, 2), [3])
+        self.assertEqual(rows(1, 2, 2, 3), [4, 2])
+        self.assertEqual(rows(2), [])
+
+    def test_a_generation_records_its_scale(self):
+        with self.conn:
+            self.conn.execute("INSERT INTO generations (id, started_at, finished_at) VALUES (1, '2026-12-01', '2026-12-01')")
+        with fake_claude({"plan": {"briefs": []}, "worker": {"findings": []}}):
+            evolver.run_generation(self.conn)
+        self.assertEqual([tuple(r) for r in self.conn.execute("SELECT id, rubric FROM generations")], [(1, None), (2, evidence.RUBRIC_VERSION)])
 
 
 class OtherChores(EvidenceCase):
