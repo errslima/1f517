@@ -348,7 +348,8 @@ class Refusals(Pages):
         self.assertEqual(len(self.one("SELECT deliverable FROM offer_versions")), x.LENGTHS["deliverable"])
 
     def test_numbers_that_are_no_numbers(self):
-        for path in ("/offer/9", "/offer/9/edit", "/offer/9/test", "/experiment/9", "/experiment/9/people", "/entry/9", "/contact/9", "/offers/new?finding=9",
+        for path in ("/offer/9", "/offer/9/edit", "/offer/9/test", "/experiment/9", "/experiment/9/people", "/entry/9", "/contact/9", "/offers/new?finding=9", "/offers/new?finding=%C2%B2",
+                     "/offers/new?finding=99999999999999999999",
                      "/offer/x", "/offer/1/people", "/experiment/1/edit", "/entry/1/edit", "/experiment/99999999999999999999"):
             self.assertEqual(self.site.get(path).status, 404, path)
         request = {"request": "invented-request-0001", "back": "experiments"}

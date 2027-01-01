@@ -272,8 +272,8 @@ def page_offer_form(conn, query: dict, message: str, error: str, kept: Kept | No
         head, up = f"Change “{e(offer['title'])}”", (f"offer/{offer['id']}", "The offer")
     else:
         back, note, head, up = "offers/new", "Write down what you sell, to whom and for how much. You can change it until a test begins.", "New offer", ("experiments", "Offers and tests")
-        if query.get("finding", "").isdigit():
-            finding = conn.execute("SELECT * FROM findings WHERE id=?", (int(query["finding"]),)).fetchone()
+        if query.get("finding"):
+            finding = conn.execute("SELECT * FROM findings WHERE id=?", (_number(query["finding"]),)).fetchone()
             if not finding:
                 return None
             fill.known, hint = from_idea(finding, query.get("plan") == "1")
