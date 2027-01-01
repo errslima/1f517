@@ -227,6 +227,11 @@ def fake_pages(pages: dict):
         yield asked
 
 
+def listed(prompt: str, heading: str) -> list:
+    """The JSON list under a heading of a prompt, such as "## Findings to judge": for answers that depend on the question."""
+    return json.JSONDecoder().raw_decode(prompt, prompt.index("[", prompt.index(heading)))[0]
+
+
 # --- the admin pages -------------------------------------------------------------------------------------------
 
 class Form:
