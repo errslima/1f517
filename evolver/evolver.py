@@ -96,7 +96,7 @@ SETTINGS_DEFAULTS = {
     "ideas_per_cell": 3,       # how many different ideas an industry × customer cell can hold
     "jobs_share": 0.35,        # share of the exploring workers that start from work people pay for
     "rest_after": 1,           # follow-up rounds without a better score before an idea rests
-    "backfill_quotes": 160,    # quotes from before quotes were sorted: at most so many are sorted per rest (0: none)
+    "backfill_quotes": 160,    # quotes that were left over or are from before quotes were sorted: at most so many per rest (0: none)
     "profile": {},             # the person who would run the services, in their own words (personal.PROFILE)
 }
 
@@ -1764,7 +1764,7 @@ def rest_left(conn) -> float:
 
 def rest(conn) -> None:
     """The pause between two generations. In the meantime earlier quotes get their year, texts that are not in English a
-    translation, and quotes from before quotes were sorted their facts. While the search service is down it is asked again every ten minutes; once it answers, the pause is no
+    translation, and quotes that were not sorted yet their facts. While the search service is down it is asked again every ten minutes; once it answers, the pause is no
     longer stretched."""
     if SERVICE["problem"]:
         search_problem(recheck=True)
@@ -1790,11 +1790,11 @@ def rest(conn) -> None:
             resting_until(ends - time.monotonic(), f"translating {n} earlier texts")
             log(f"{into_english(conn, groups, stop)} of {n} earlier texts checked for English or translated")
         most = int(get_settings(conn)["backfill_quotes"])
-        older = len(evidence.pending(conn, older=True)) if most > 0 and not stop() else 0
-        if older:
-            resting_until(ends - time.monotonic(), f"sorting {min(most, older)} of {older} earlier quotes")
-            log(f"sorted {evidence.sort_older(conn, most, stop)} of {older} earlier quotes")
-        if dated or groups or older:
+        unsorted = len(evidence.waiting(conn)) if most > 0 and not stop() else 0
+        if unsorted:
+            resting_until(ends - time.monotonic(), f"sorting {min(most, unsorted)} of {unsorted} waiting quotes")
+            log(f"sorted {evidence.sort_waiting(conn, most, stop)} of {unsorted} waiting quotes")
+        if dated or groups or unsorted:
             write_digest(conn)
     except (UsageLimit, ClaudeError) as e:
         log(f"the chores during the rest stopped, they go on after the next generation: {e}")

@@ -557,7 +557,7 @@ class Holds(EvidenceCase):
         self.assertEqual(json.loads(self.finding(idea)["hold"])["quotes"], [first])
         evidence.lift_hold(self.conn, idea)
         with fake_claude({"triage": answering({"Onze leverancier": {"shows": "against", "serious": True}})}):  # an older quote, on the page all along
-            evidence.sort_older(self.conn, 50)
+            evidence.sort_waiting(self.conn, 50)
         self.assertEqual(self.row(ids["unfiled_quote"])["serious"], 1)
         self.assertIsNone(evidence.on_hold(self.finding(idea)))
 
@@ -684,17 +684,17 @@ class Backfill(EvidenceCase):
         with fake_claude({"triage": self.all_need}):
             for expected in (in_test, marked, best, after):
                 before = self.sorted_now()
-                self.assertEqual(evidence.sort_older(self.conn, 1), 1)
+                self.assertEqual(evidence.sort_waiting(self.conn, 1), 1)
                 self.assertEqual(self.sorted_now() - before, set(expected))
-            self.assertEqual(evidence.sort_older(self.conn, 1), 0)
+            self.assertEqual(evidence.sort_waiting(self.conn, 1), 0)
 
     def test_it_keeps_to_its_limit_and_stops_when_asked(self):
         self.older("Busy", 7.0, 100)
         with fake_claude({"triage": self.all_need}) as calls:
-            self.assertEqual(evidence.sort_older(self.conn, 50), 50)
+            self.assertEqual(evidence.sort_waiting(self.conn, 50), 50)
             self.assertEqual(len(calls), 2)
-            self.assertEqual(evidence.sort_older(self.conn, 50, stop=lambda: len(calls) == 3), 40)  # asked to stop during its first call
-            self.assertEqual(evidence.sort_older(self.conn, 50, stop=lambda: True), 0)
+            self.assertEqual(evidence.sort_waiting(self.conn, 50, stop=lambda: len(calls) == 3), 40)  # asked to stop during its first call
+            self.assertEqual(evidence.sort_waiting(self.conn, 50, stop=lambda: True), 0)
         self.assertEqual((len(calls), len(self.sorted_now())), (3, 90))
 
     def test_the_usage_limit_halfway_keeps_what_was_done(self):
@@ -709,6 +709,25 @@ class Backfill(EvidenceCase):
         self.rest({"triage": limited, "translate": {"results": []}})
         self.assertEqual((len(calls), len(self.sorted_now())), (2, 40))
         self.assertEqual(self.conn.execute("SELECT SUM(tries) FROM evidence").fetchone()[0], 0)  # a limit is no failed attempt
+
+    def test_what_did_not_fit_in_the_generation_goes_first(self):
+        _, old = self.older("Old", 9.0)
+        idea = self.idea("New", 5.5)
+        left_over = self.quote(idea, JOB, triage="pending")
+        failed = self.quote(idea, SELLER, triage="pending", tries=1)
+        with fake_claude({"triage": self.all_need}):
+            evidence.sort_waiting(self.conn, 1)
+            self.assertEqual(self.sorted_now(), {left_over})
+            evidence.sort_waiting(self.conn, 10)
+        self.assertEqual(self.sorted_now(), {left_over, *old})
+        self.assertEqual(self.row(failed)["triage"], "pending")  # its next attempt is in the next generation
+
+    def test_a_call_is_filled_with_whole_ideas(self):
+        for title, score, count in (("Large", 8.0, 25), ("Too large for the rest of the call", 7.0, 20), ("Small", 6.0, 15)):
+            self.older(title, score, count)
+        with fake_claude({"triage": self.all_need}) as calls:
+            evidence.sort_waiting(self.conn, 100)
+        self.assertEqual([[len(i["quotes"]) for i in listed(c.prompt, "## Ideas (")] for c in calls], [[25, 15], [20]])
 
     def test_zero_turns_it_off(self):
         self.older("Busy", 7.0, 3)
@@ -734,20 +753,33 @@ class Backfill(EvidenceCase):
         self.assertEqual(self.sorted_now(), waiting)
         self.assertEqual([tuple(r) for r in self.conn.execute(kept)], before)
 
+    def test_until_its_turn_an_old_idea_says_that_it_was_not_sorted(self):
+        ids = self.old_database()
+        self.upgrade()
+        self.assertEqual({tuple(r) for r in self.conn.execute("SELECT triage, kind, party, weighed, flagged FROM evidence")}, {(None,) * 5})
+        self.assertEqual([r["hold"] for r in self.conn.execute("SELECT DISTINCT hold FROM findings")], [None])
+        with Site() as site:
+            self.assertIn("not sorted yet", site.get("/ideas").text)
+            page = site.get(f"/finding/{ids['strong']}").text
+        self.assertIn("not sorted yet", page)
+        self.assertIn("We pay € 90 a month for this.", page)
+        # A quote that its finder already called a contradiction doesn't wait for the backfill.
+        self.assertEqual(evidence.priority(self.conn), [ids["strong"]])
+
     def test_an_own_quote_moves_to_its_heading_and_a_reviewed_one_stays(self):
         idea = self.idea(quotes=[])
         mine = self.quote(idea, JOB, verdict="need", source_finding=idea, generation=1)
         reviewed = self.quote(idea, SELLER, verdict="gap", generation=1)
         answer = {"shows": "payment", "speaker": "customer", "kind": "budget"}
         with fake_claude({"triage": lambda p: {"results": [{"id": q["id"], **answer} for i in listed(p, "## Ideas (") for q in i["quotes"]]}}):
-            evidence.sort_older(self.conn, 10)
+            evidence.sort_waiting(self.conn, 10)
         self.assertEqual((self.row(mine)["verdict"], self.row(reviewed)["verdict"]), ("payment", "gap"))
 
     def test_quotes_without_an_answer_are_left_alone_after_three_rests(self):
         _, quotes = self.older("Odd", 7.0, 2)
         with fake_claude({"triage": {"results": []}}) as calls:
             for _ in range(5):
-                evidence.sort_older(self.conn, 10)
+                evidence.sort_waiting(self.conn, 10)
         self.assertEqual(len(calls), 3)
         self.assertEqual([(self.row(q)["triage"], self.row(q)["verdict"]) for q in quotes], [("failed", "need")] * 2)
 

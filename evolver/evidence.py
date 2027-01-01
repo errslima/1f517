@@ -338,7 +338,7 @@ def next_batch(rows: list, asked: set[int], most: int = TRIAGE_QUOTES) -> dict[i
             most = min(most, RETRY_QUOTES)
         room = most - sum(map(len, batch.values()))
         if batch and len(quotes) > room:
-            break
+            continue  # it comes first in the next call
         batch[idea] = quotes[:room]
     return batch
 
@@ -358,7 +358,7 @@ def triage_entry(conn, idea: int, quotes: list) -> dict:
     return out
 
 
-def sort_batch(conn, batch: dict[int, list], generation: int) -> int:
+def sort_batch(conn, batch: dict[int, list]) -> int:
     """One call: what each of these quotes shows. A quote without a usable answer stays pending, and is left alone after
     a few attempts. Returns how many were sorted."""
     prompt = f"## Ideas ({len(batch)})\n" + json.dumps([triage_entry(conn, idea, quotes) for idea, quotes in batch.items()],
@@ -422,7 +422,7 @@ def sort_new(conn, generation: int) -> None:
         asked |= {r["id"] for quotes in batch.values() for r in quotes}
         evolver.set_state("sorting quotes", f"generation {generation}: {len(pending(conn))} left")
         try:
-            done += sort_batch(conn, batch, generation)
+            done += sort_batch(conn, batch)
             failures = 0
         except (evolver.UsageLimit, evolver.ClaudeAuthError):
             raise
@@ -433,18 +433,24 @@ def sort_new(conn, generation: int) -> None:
         evolver.log(f"gen {generation}: sorted {done} of {len(asked)} new quotes; {len(pending(conn))} wait")
 
 
-def sort_older(conn, most: int, stop=lambda: False) -> int:
-    """During the rest: quotes from before quotes were sorted, at most so many. Scores stay as they are until an idea's next
-    review. Returns how many were done."""
+def waiting(conn) -> list:
+    """What to sort during the rest: new quotes that didn't fit in their generation, then those from before quotes were
+    sorted. One that failed waits for the next generation, so that a bad hour doesn't use up its attempts."""
+    return [*(r for r in pending(conn) if not r["tries"]), *pending(conn, older=True)]
+
+
+def sort_waiting(conn, most: int, stop=lambda: False) -> int:
+    """During the rest: sort at most so many of the waiting quotes. Scores stay as they are until an idea's next review.
+    Returns how many were done."""
     asked: set[int] = set()
     done = failures = 0
     while len(asked) < most and failures < 2 and not stop():
-        batch = next_batch(pending(conn, older=True), asked, min(TRIAGE_QUOTES, most - len(asked)))
+        batch = next_batch(waiting(conn), asked, min(TRIAGE_QUOTES, most - len(asked)))
         if not batch:
             break
         asked |= {r["id"] for quotes in batch.values() for r in quotes}
         try:
-            done += sort_batch(conn, batch, 0)
+            done += sort_batch(conn, batch)
             failures = 0
         except (evolver.UsageLimit, evolver.ClaudeAuthError):
             raise

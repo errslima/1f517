@@ -800,10 +800,10 @@ def page_settings(message: str = "", error: str = "") -> str:
 <label>Workers per generation <input type="number" name="briefs_per_gen" min="1" max="200" value="{s['briefs_per_gen']}"></label>
 <label>Workers at the same time <input type="number" name="concurrency" min="1" max="10" value="{s['concurrency']}"></label>
 <label>Minutes between generations, at least <input type="number" name="interval_min" min="5" max="1440" step="any" value="{s['interval_min']:g}"></label>
-<label>Earlier quotes to sort between generations, at most (0 = none) <input type="number" name="backfill_quotes" min="0" max="2000" value="{s['backfill_quotes']}"></label>
+<label>Waiting quotes to sort between generations, at most (0 = none) <input type="number" name="backfill_quotes" min="0" max="2000" value="{s['backfill_quotes']}"></label>
 </div>
-<p class="muted small">Quotes found before Evolver recorded who said them and what was paid are sorted while it rests, about 40 per
-Claude call. Scores only change at an idea's next review.</p>
+<p class="muted small">For every quote, Evolver records who said it and what was asked or paid. Quotes that are still without that, mostly from
+before it did so, are sorted while it rests: about 40 per Claude call. Scores only change at an idea's next review.</p>
 <p class="muted small">Every worker and judge call uses your Claude plan's usage limits, which your own Claude use shares. The time between
 generations grows by itself if the searches would go over Keenable's free 100,000 a month.</p>
 <button>Save</button></form></section>
