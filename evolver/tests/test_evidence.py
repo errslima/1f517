@@ -3,6 +3,7 @@
 import datetime as dt
 import json
 import re
+import subprocess
 import unittest
 from unittest import mock
 
@@ -378,6 +379,16 @@ class Sorting(EvidenceCase):
             evidence.sort_new(self.conn, 2)
         self.assertEqual(self.one("SELECT COUNT(*) FROM evidence WHERE triage='done'"), evidence.TRIAGE_QUOTES + 5)
         self.assertEqual(asked[1], asked[2])
+
+    def test_a_call_that_the_plan_refuses_costs_no_attempt(self):
+        """The Claude program's own words for a reached limit, all the way to the quotes."""
+        self.quote(self.idea(), "The till is never right.", triage="pending")
+        answer = json.dumps({"subtype": "success", "is_error": True, "result": "You've hit your 5-hour limit · resets 6:10pm (UTC)"})
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1, answer, "")):
+            for _ in range(evidence.TRIES):
+                with self.assertRaises(evolver.UsageLimit):
+                    evidence.sort_new(self.conn, 2)
+        self.assertEqual([tuple(r) for r in self.conn.execute("SELECT triage, tries FROM evidence")], [("pending", 0)])
 
     def test_no_more_than_six_calls_per_generation(self):
         for n in range(8):

@@ -6,6 +6,7 @@ Generation 1 explores four cells. Generation 2 follows up two ideas, starts from
 import datetime as dt
 import json
 import random
+import subprocess
 import threading
 import unittest
 from unittest import mock
@@ -236,6 +237,33 @@ class Generations(Case):
         with self.conn:
             for table in ("generations", "briefs", "findings", "evidence", "translations", "calls"):
                 self.conn.execute(f"DELETE FROM {table}")
+
+
+class ReachedLimit(Case):
+    """How the Claude program itself says that the plan's limit is reached, and what becomes of the work then."""
+
+    def refuse(self, limit: str):
+        """Every call is refused with these words, as on 1 January 2027: an error whose subtype is "success"."""
+        answer = {"type": "result", "subtype": "success", "is_error": True, "num_turns": 1, "total_cost_usd": 0,
+                  "result": f"You've hit your {limit} · resets 6:10pm (UTC)"}
+        return mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1, json.dumps(answer, ensure_ascii=False), ""))
+
+    def test_each_wording_is_known(self):
+        for n, limit in enumerate(("limit", "session limit", "weekly limit", "5-hour limit"), 1):
+            with self.subTest(limit):
+                with self.refuse(limit), self.assertRaises(evolver.UsageLimit) as refused:
+                    evolver.run_claude(self.conn, "plan", "opus", "system", "Hello", max_turns=1)
+                resume = refused.exception.resume_at
+                self.assertEqual((resume.hour, resume.minute), (18, 13))  # three minutes after the reset
+                self.assertEqual(self.one("SELECT COUNT(*) FROM calls WHERE ok=0 AND error LIKE 'usage limit: %'"), n)
+
+    def test_refused_research_waits_for_the_reset(self):
+        with self.conn:
+            generation = self.conn.execute("INSERT INTO generations (started_at) VALUES (?)", (evolver.now_iso(),)).lastrowid
+            self.conn.execute("INSERT INTO briefs (generation, kind, brief) VALUES (?, 'explore', 'Look around')", (generation,))
+        with self.refuse("5-hour limit"), self.assertRaises(evolver.UsageLimit):
+            evolver.run_briefs(self.conn, generation)
+        self.assertEqual(self.one("SELECT status FROM briefs"), "pending")
 
 
 if __name__ == "__main__":

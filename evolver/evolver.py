@@ -391,7 +391,7 @@ class ClaudeAuthError(ClaudeError):
     """The subscription login is missing, expired or revoked."""
 
 
-_LIMIT_RE = re.compile(r"hit your [\w ]*limit[^\n\"]*?resets ([^\n\"]+)", re.I)
+_LIMIT_RE = re.compile(r"hit your [\w -]*limit[^\n\"]*?resets ([^\n\"]+)", re.I)
 _TIME_RE = re.compile(r"(?:(mon|tue|wed|thu|fri|sat|sun)\w*\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)", re.I)
 _AUTH_RE = re.compile(r"invalid api key|authentication_error|oauth token (has expired|is invalid)|please run /login|"
                       r"not logged in|invalid bearer token|401 unauthorized", re.I)
