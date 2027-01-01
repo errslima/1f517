@@ -67,6 +67,9 @@ button.small, .vote button { padding: 4px 10px; font-size: 13px; white-space: no
 .row > .vote:last-child:not(:first-child) { flex: 0; }
 table.ideas tr[id] { scroll-margin-top: 90px; }
 tr.voted td { background: var(--bg); border-left: 4px solid var(--accent); padding: 14px; } tr.voted .row { margin-top: 8px; }
+.hold { margin: 14px 0; padding: 12px 14px; background: var(--warn-bg); border-left: 4px solid var(--warn); border-radius: 8px; display: grid; gap: 8px; justify-items: start; }
+.quotes form.check { display: inline; } .quotes form.check button { font-size: 13px; text-decoration: underline; }
+.quotes li[id] { scroll-margin-top: 20px; } .quotes li:target blockquote { border-left-color: var(--accent); background: var(--bg); }
 .opinion { margin: 14px 0 18px; padding: 12px 14px; background: var(--bg); border-radius: 8px; display: grid; gap: 8px; }
 details > summary { cursor: pointer; font-weight: 650; }
 details[open] > summary { margin-bottom: 8px; }

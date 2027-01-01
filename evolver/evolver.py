@@ -62,7 +62,9 @@ if __name__ == "__main__":
     # web.py does `import evolver`; make that the running module, not a second copy with its own state.
     sys.modules.setdefault("evolver", sys.modules[__name__])
 
-import personal  # noqa: E402 - it imports this module in turn
+import evidence  # noqa: E402 - these two import this module in turn
+import personal  # noqa: E402
+from evidence import IN_DOSSIER  # noqa: E402
 from personal import marked, rank, suits  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent
@@ -201,10 +203,24 @@ _MIGRATIONS = {
                  "recheck INTEGER NOT NULL DEFAULT 0",  # 1: score it again, because many of its quotes turned out old
                  # personal.py: how well it suits the person, for which version of their profile; their vote; the test plan
                  "fit REAL", "fit_reason TEXT", "fit_key TEXT", "vote INTEGER", "vote_note TEXT", "voted_at TEXT",
-                 "plan TEXT", "plan_at TEXT"],
+                 "plan TEXT", "plan_at TEXT",
+                 # evidence.py: why the idea is on hold (JSON: why, quotes, by, since); the newest quote when the person lifted it
+                 "hold TEXT", "hold_lifted INTEGER"],
     "evidence": ["year INTEGER",  # when the quote was written; 0: nothing on the page tells, NULL: not looked at yet
-                 "matched TEXT"],  # where the quote was found: page, or search_excerpt (the text of a search result); NULL: not recorded
-    "generations": ["top_score REAL", "top10 REAL", "top10_you REAL"],  # top10_you: with the fit taken into account
+                 "matched TEXT",  # where the quote was found: page, or search_excerpt (the text of a search result); NULL: not recorded
+                 # evidence.py. triage: pending, done, failed; NULL: from before quotes were sorted. tries: failed attempts
+                 "triage TEXT", "tries INTEGER NOT NULL DEFAULT 0",
+                 # What triage found: the heading it suggests (or no), could it rule out the idea, who speaks, what kind of money it
+                 # is about, for what work and where, how much, in what currency, per what, when, and who is behind the quote
+                 "suggests TEXT", "serious INTEGER NOT NULL DEFAULT 0", "speaker TEXT", "kind TEXT", "task TEXT", "market TEXT",
+                 "amount_from REAL", "amount_to REAL", "currency TEXT", "unit TEXT", "dated TEXT", "who TEXT",
+                 # party: the lowest id of the quotes from the same buyer, seller or incident; party_sure: surely not another party
+                 "party INTEGER", "party_sure INTEGER NOT NULL DEFAULT 0",
+                 # flagged: when the person asked to check it again; weighed: the generation whose review filed it;
+                 # left_out: reviews that were asked about it and said nothing
+                 "flagged TEXT", "weighed INTEGER", "left_out INTEGER NOT NULL DEFAULT 0"],
+    "generations": ["top_score REAL", "top10 REAL", "top10_you REAL",  # top10_you: with the fit taken into account
+                    "rubric INTEGER"],  # the version of the scale its scores were given on (evidence.RUBRIC_VERSION); NULL: 1
 }
 # Finding status: new, requeue (to be judged again), elite (an idea in the pool), merged (its evidence went to the
 # idea it repeats), superseded (pushed out of a full cell), reshaped (replaced by a rewritten version), retired, dropped,
@@ -212,10 +228,10 @@ _MIGRATIONS = {
 # reshape: what became of an idea when it came to rest: "kept", "retired" or the id of the rewritten version.
 # Brief status: pending, done, failed, void (ran while search was down in December 2026; its cell counts as unexplored).
 # Evidence verdict: new, need, payment, gap, against (in the dossier); no (not relevant), skipped (never weighed).
-IN_DOSSIER = ("need", "payment", "gap", "against")
 
 # Indexes run after the columns above, so that they can use them.
 INDEXES = """
+CREATE INDEX IF NOT EXISTS evidence_triage ON evidence (triage, verdict);
 """
 
 
@@ -440,7 +456,7 @@ def _on_page(quote: str, page: str) -> bool:
     return re.search(before + re.escape(quote) + after, page) is not None
 
 
-def verify_evidence(evidence: list[dict], page_cache: dict, limit: int = 6, seen: dict | None = None) -> list[dict]:
+def verify_evidence(offered: list[dict], page_cache: dict, limit: int = 6, seen: dict | None = None) -> list[dict]:
     """Mark each {url, quote} as verified if the quote (ignoring case, spacing, punctuation) is on the page.
 
     Some sites, such as Reddit, cannot be opened from here. For those the text that came with the worker's search
@@ -448,7 +464,7 @@ def verify_evidence(evidence: list[dict], page_cache: dict, limit: int = 6, seen
     A verified quote gets the `year` it was written, or 0 if nothing tells, and `matched`: whether it was found on the
     page or in a search_excerpt."""
     checked = []
-    for item in evidence[:limit]:
+    for item in offered[:limit]:
         url, quote = str(item.get("url", "")).strip(), str(item.get("quote", "")).strip()
         status, squashed, written = "unverified", _squash(quote), {}
         if url and squashed:
@@ -467,7 +483,8 @@ def verify_evidence(evidence: list[dict], page_cache: dict, limit: int = 6, seen
             if found:
                 written = {"year": dates.year_written(url, quote, page and page[1], published) or 0,
                            "matched": "search_excerpt" if page is None else "page"}
-        checked.append({"url": url, "quote": quote, "status": status, **written})
+        by = " ".join(str(item.get("by") or "").split())[:120]  # the worker's word for who says it
+        checked.append({"url": url, "quote": quote, "status": status, **({"by": by} if by else {}), **written})
     return checked
 
 
@@ -490,7 +507,8 @@ def compact_finding(row: sqlite3.Row, with_quotes: bool = False) -> dict:
     if row["industry"]:
         out["cell"] = {"industry": row["industry"], "customer": row["customer_type"], "region": row["region"]}
     if with_quotes:
-        out["evidence"] = [{k: v for k, v in e.items() if k != "matched" and (k != "year" or v)} for e in json.loads(row["verification"] or "[]")]
+        out["evidence"] = [{"n": n, **{k: v for k, v in e.items() if k != "matched" and (k != "year" or v)}}
+                           for n, e in enumerate(json.loads(row["verification"] or "[]"), 1)]
     else:
         out["sources"] = [e["url"] for e in json.loads(row["verification"] or "[]")]
     return out
@@ -506,13 +524,16 @@ def dossier_summary(conn, row: sqlite3.Row) -> dict:
     out = compact_finding(row)
     own_sources = out.pop("sources")
     notes = json.loads(row["dossier"] or "{}")
-    evidence = dossier_rows(conn, row["id"])
-    if evidence:
+    filed = dossier_rows(conn, row["id"])
+    if filed:
         out.pop("quotes_verified")
-        out["dossier"] = {"pages": len({r["url"] for r in evidence}), **Counter(r["verdict"] for r in evidence)}
+        out["dossier"] = {"pages": len({r["url"] for r in filed}), **Counter(r["verdict"] for r in filed),
+                          "money": evidence.in_words(evidence.tally(filed))}
+    if evidence.on_hold(row):
+        out["on_hold"] = evidence.on_hold(row)
     out["judge"] = row["reason"]
     out.update({k: notes[k] for k in ("missing", "payment", "competitors") if notes.get(k)})
-    out["sources"] = sorted({r["url"] for r in evidence} | set(own_sources))
+    out["sources"] = sorted({r["url"] for r in filed} | set(own_sources))
     return out
 
 
@@ -703,14 +724,19 @@ def run_worker(prompt: str, hn: bool = True, parents: list[int] | None = None, b
     for f in (reply.get("findings") or [])[:3]:
         if not isinstance(f, dict) or not f.get("title"):
             continue
-        evidence = [e for e in (f.get("evidence") or []) if isinstance(e, dict)]
-        findings.append((f, verify_evidence(evidence, page_cache, seen=seen)))
+        checked = verify_evidence([e for e in (f.get("evidence") or []) if isinstance(e, dict)], page_cache, seen=seen)
+        paid = f.pop("payment_quotes", None)
+        paid = [checked[n - 1]["quote"] for n in (paid if isinstance(paid, list) else [])
+                if isinstance(n, int) and 1 <= n <= len(checked) and checked[n - 1]["status"] == "verified"]
+        f["willingness_to_pay"] = evidence.supported(str(f.get("willingness_to_pay") or ""), paid)
+        findings.append((f, checked))
     offered = [e for e in (reply.get("idea_evidence") or []) if isinstance(e, dict)][:12] if parents else []
     for_ideas = []
     for item, checked in zip(offered, verify_evidence(offered, page_cache, limit=12, seen=seen)):
         if checked["status"] == "verified":
             idea = item.get("idea") if item.get("idea") in parents else parents[0]
-            for_ideas.append((idea, checked["url"], checked["quote"], str(item.get("shows") or "")[:20], checked["year"], checked["matched"]))
+            for_ideas.append((idea, checked["url"], checked["quote"], str(item.get("shows") or "")[:20], checked["year"],
+                              checked["matched"], checked.get("by")))
     return reply, findings, for_ideas
 
 
@@ -766,9 +792,8 @@ def run_briefs(conn, generation: int) -> None:
                      sum(c["status"] == "verified" for c in checked), json.dumps(checked, ensure_ascii=False),
                      now_iso()),
                 )
-            conn.executemany("INSERT OR IGNORE INTO evidence (idea, brief_id, generation, url, quote, shows, year, matched)"
-                             " VALUES (?,?,?,?,?,?,?,?)", [(idea, brief["id"], generation, url, quote, shows, year, matched)
-                                                           for idea, url, quote, shows, year, matched in for_ideas])
+            conn.executemany("INSERT OR IGNORE INTO evidence (idea, brief_id, generation, url, quote, shows, year, matched, who, triage)"
+                             " VALUES (?,?,?,?,?,?,?,?,?,'pending')", [(idea, brief["id"], generation, *quote) for idea, *quote in for_ideas])
             conn.execute("UPDATE briefs SET status='done', notes=?, finished_at=? WHERE id=?",
                          (str(reply.get("notes") or "")[:1000], now_iso(), brief["id"]))
             conn.commit()
@@ -787,8 +812,8 @@ def date_quotes(conn, stop=lambda: False) -> int:
     """New quotes get their year when they are checked; this is for the ones filed before that. Opens each page once, the
     best ideas first. An idea that turns out to rest on old quotes is scored again. Returns how many quotes were looked at."""
     pages: dict[str, list[sqlite3.Row]] = {}
-    for r in conn.execute("SELECT e.id, e.idea, e.url, e.quote FROM evidence e JOIN findings f ON f.id=e.idea WHERE e.year IS NULL"
-                          f" AND f.status='elite' AND e.verdict IN ({','.join('?' * len(IN_DOSSIER))}) ORDER BY f.score DESC, e.id", IN_DOSSIER):
+    for r in conn.execute("SELECT e.id, e.idea, e.url, e.quote, e.verdict FROM evidence e JOIN findings f ON f.id=e.idea WHERE e.year IS NULL"
+                          f" AND f.status='elite' AND e.verdict IN ({','.join('?' * len(evidence.SHOWN))}) ORDER BY f.score DESC, e.id", evidence.SHOWN):
         pages.setdefault(r["url"], []).append(r)
     next_turn: dict[str, float] = {}  # per site: one page every second and a half
     lock = threading.Lock()
@@ -816,7 +841,7 @@ def date_quotes(conn, stop=lambda: False) -> int:
                      for url, page in zip(part, pool.map(look, part)) for r in pages[url]}
             with conn:
                 conn.executemany("UPDATE evidence SET year=? WHERE id=?", [(year, quote) for quote, year in years.items()])
-                for idea in {r["idea"] for url in part for r in pages[url]}:
+                for idea in {r["idea"] for url in part for r in pages[url] if r["verdict"] != "new"}:
                     known = [r["year"] for r in dossier_rows(conn, idea)]
                     if None not in known and sum(map(dates.is_old, known)) >= OLD_SHARE * len(known):
                         conn.execute("UPDATE findings SET recheck=1 WHERE id=? AND score >= ?", (idea, RESHAPE_BELOW))
@@ -849,9 +874,9 @@ def untranslated(conn) -> list[list[tuple]]:
     group belong in one call. Quotes and briefs have no finding or field: (None, None, text). Rejected findings that no
     idea links to are left out."""
     known = {r[0] for r in conn.execute("SELECT text FROM translations")}
-    evidence: dict[int, list[str]] = {}
-    for r in conn.execute(f"SELECT idea, quote FROM evidence WHERE verdict IN ({','.join('?' * len(IN_DOSSIER))}) ORDER BY id", IN_DOSSIER):
-        evidence.setdefault(r["idea"], []).append(r["quote"])
+    quotes: dict[int, list[str]] = {}
+    for r in conn.execute(f"SELECT idea, quote FROM evidence WHERE verdict IN ({','.join('?' * len(evidence.SHOWN))}) ORDER BY id", evidence.SHOWN):
+        quotes.setdefault(r["idea"], []).append(r["quote"])
     groups: list[list[tuple]] = []
     for r in conn.execute("SELECT f.id, f.data, f.english, f.verification, b.kind, b.brief FROM findings f"
                           " LEFT JOIN briefs b ON b.id=f.brief_id WHERE f.status NOT IN ('dropped', 'merged')"
@@ -859,7 +884,7 @@ def untranslated(conn) -> list[list[tuple]]:
                           " ORDER BY f.status='elite' DESC, f.id DESC").fetchall():
         if not r["english"]:
             groups += idea_texts([r])
-        texts = [q["quote"] for q in json.loads(r["verification"] or "[]")] + evidence.get(r["id"], [])
+        texts = [q["quote"] for q in json.loads(r["verification"] or "[]")] + quotes.get(r["id"], [])
         if r["kind"] in ("develop", "mutate"):  # the other briefs are written by code, in English
             texts.append(r["brief"])
         for text in texts:
@@ -1140,9 +1165,9 @@ def apply_judgment(conn, row, result: dict, grid: dict, min_score: float, per_ce
     region = gridlib.match_label(result.get("region"), grid["regions"])
     score = clean_score(result.get("score"))
     reason = str(result.get("reason") or "")[:500]
-    conn.execute("UPDATE findings SET score=?, reason=?, industry=?, customer_type=?, region=?, peak=?, stalled=0,"
+    conn.execute("UPDATE findings SET score=?, reason=?, verification=?, industry=?, customer_type=?, region=?, peak=?, stalled=0,"
                  " reviewed_gen=NULL, dossier=?, history=? WHERE id=?",
-                 (score, reason, industry, customer, region, score,
+                 (score, reason, evidence.cited_quotes(row["verification"], result), industry, customer, region, score,
                   json.dumps({"missing": str(result.get("missing") or "")[:300]}, ensure_ascii=False),
                   json.dumps([[generation, score]]), row["id"]))
     same = result.get("duplicate_of")
@@ -1308,18 +1333,19 @@ def judge_generation(conn, generation: int) -> None:
 # --- dossiers ------------------------------------------------------------------------------------
 
 def collect_evidence(conn) -> None:
-    """Hand each idea in the pool the verified quotes of findings that built on it or repeated it."""
+    """Hand each idea in the pool its own verified quotes, and those of findings that built on it or repeated it. They all
+    wait to be sorted; `shows` is where the judge or the worker would file them."""
     ideas = {r["id"]: r for r in conn.execute("SELECT * FROM findings WHERE status='elite'")}
 
     merged = dict(conn.execute("SELECT id, merged_into FROM findings WHERE merged_into IS NOT NULL").fetchall())
 
     def quotes(row):
-        return [(e["url"], e["quote"], e.get("year"), e.get("matched")) for e in json.loads(row["verification"] or "[]") if e["status"] == "verified"]
+        return [(e["url"], e["quote"], e.get("as"), e.get("year"), e.get("matched"), e.get("by")) for e in json.loads(row["verification"] or "[]") if e["status"] == "verified"]
 
     with conn:
         for idea in ideas.values():
-            conn.executemany("INSERT OR IGNORE INTO evidence (idea, source_finding, generation, url, quote, year, matched, verdict)"
-                             " VALUES (?,?,?,?,?,?,?,'need')",
+            conn.executemany("INSERT OR IGNORE INTO evidence (idea, source_finding, generation, url, quote, shows, year, matched, who, triage)"
+                             " VALUES (?,?,?,?,?,?,?,?,?,'pending')",
                              [(idea["id"], idea["id"], idea["generation"], *quote) for quote in quotes(idea)])
         # best sources first, so that a cut in weigh_queue keeps the most promising quotes
         for row in conn.execute("SELECT * FROM findings WHERE status NOT IN ('new', 'requeue') AND quotes_verified > 0"
@@ -1327,16 +1353,17 @@ def collect_evidence(conn) -> None:
             built_on = {merged.get(p, p) for p in json.loads(row["parents"] or "[]")}
             targets = ({row["merged_into"]} | built_on) & ideas.keys() - {row["id"]}
             for idea in targets:
-                conn.executemany("INSERT OR IGNORE INTO evidence (idea, source_finding, brief_id, generation, url, quote, year, matched)"
-                                 " VALUES (?,?,?,?,?,?,?,?)",
+                conn.executemany("INSERT OR IGNORE INTO evidence (idea, source_finding, brief_id, generation, url, quote, shows, year, matched, who, triage)"
+                                 " VALUES (?,?,?,?,?,?,?,?,?,?,'pending')",
                                  [(idea, row["id"], row["brief_id"], row["generation"], *quote) for quote in quotes(row)])
 
 
 def weigh_queue(conn, worked: set[int]) -> dict[int, list[sqlite3.Row]]:
     """The ideas to score again, each with its new quotes: those that had a follow-up, weaker ones that gathered a few
-    quotes along the way, and some whose quotes turned out to be old. Quotes for the other ideas wait: one or two never
-    changed a score, and for a strong idea stray quotes never did at all. A quote from each page goes before second
-    quotes; anything beyond the cap is skipped."""
+    quotes along the way, and some whose quotes turned out to be old. Then, whatever their score or rest, a few ideas with
+    a quote that can't wait (evidence.priority). Other quotes wait: one or two never changed a score, and for a strong
+    idea stray quotes never did at all. An idea's own quotes are no reason for a review, because the judge weighed them.
+    Urgent quotes go first, then one from each page; anything beyond the cap is skipped."""
     new: dict[int, list] = {}
     for r in conn.execute("SELECT * FROM evidence WHERE verdict='new' ORDER BY id").fetchall():
         new.setdefault(r["idea"], []).append(r)
@@ -1344,28 +1371,36 @@ def weigh_queue(conn, worked: set[int]) -> dict[int, list[sqlite3.Row]]:
     rechecks = RECHECKS
     for r in conn.execute("SELECT id, score, recheck FROM findings WHERE status='elite' ORDER BY score DESC").fetchall():
         quotes = new.get(r["id"], [])
+        brought = sum(not evidence.own(q) for q in quotes)
         recheck = r["recheck"] and rechecks > 0
-        if recheck or quotes and (r["id"] in worked or r["score"] < LEADER and len(quotes) >= STRAY_QUOTES):
+        if recheck or brought and (r["id"] in worked or r["score"] < LEADER and brought >= STRAY_QUOTES):
             by_idea[r["id"]] = quotes
             rechecks -= recheck
+    urgent = [idea for idea in evidence.priority(conn) if idea not in by_idea]
+    by_idea.update({idea: new.get(idea, []) for idea in urgent[:evidence.PRIORITY_IDEAS]})
+    if urgent:
+        log(f"  {len(urgent[:evidence.PRIORITY_IDEAS])} ideas are reviewed for a quote that can't wait; "
+            f"{len(urgent[evidence.PRIORITY_IDEAS:])} more wait for the next generation")
     with conn:
         for idea, rows in by_idea.items():
             nth: Counter = Counter()
             order = []
             for r in rows:
-                order.append((nth[r["url"]], r["id"], r))
+                order.append((not evidence.urgency(r), nth[r["url"]], r["id"], r))
                 nth[r["url"]] += 1
-            order.sort(key=lambda t: t[:2])
-            conn.executemany("UPDATE evidence SET verdict='skipped' WHERE id=?", [(i,) for _, i, _ in order[DOSSIER_QUOTES:]])
-            by_idea[idea] = [r for _, _, r in order[:DOSSIER_QUOTES]]
+            order.sort(key=lambda t: t[:3])
+            conn.executemany("UPDATE evidence SET verdict='skipped' WHERE id=?",
+                             [(r["id"],) for *_, r in order[DOSSIER_QUOTES:] if not evidence.own(r)])
+            by_idea[idea] = [r for *_, r in order[:DOSSIER_QUOTES]]
     return by_idea
 
 
 def review_dossiers(conn, generation: int) -> None:
-    """File the new evidence of each idea and score its whole dossier again; then count the rounds of follow-up
+    """Sort the new evidence, file it under each idea and score those dossiers again; then count the rounds of follow-up
     that brought no improvement."""
     settings = get_settings(conn)
     collect_evidence(conn)
+    evidence.sort_new(conn, generation)
     worked = {p for r in conn.execute("SELECT parents FROM briefs WHERE generation=? AND kind='develop' AND status='done'",
                                       (generation,)) for p in json.loads(r["parents"] or "[]")[:1]}
     queue = weigh_queue(conn, worked)
@@ -1380,23 +1415,27 @@ def review_dossiers(conn, generation: int) -> None:
             quotes += len(new)
         set_state("reviewing dossiers", f"generation {generation}: {len(queue)} ideas left")
         rows = {i: conn.execute("SELECT * FROM findings WHERE id=?", (i,)).fetchone() for i in batch}
+        entries = [review_entry(conn, rows[i], queue[i]) for i in batch]
+        # What each review is asked to file: the new quotes, and the filed ones that the person doubts.
+        asked = {e["id"]: [q["id"] for q in e["new_evidence"]] + [q["id"] for q in e["filed_evidence"] if q.get("doubted")] for e in entries}
         prompt = "\n\n".join([f"## Focus\n{settings['focus']}", f"## Today\n{dt.date.today().isoformat()}",
-                              f"## Ideas to review ({len(batch)})\n" + json.dumps(
-            [review_entry(conn, rows[i], queue[i]) for i in batch], ensure_ascii=False, indent=1)])
+                              f"## Ideas to review ({len(batch)})\n" + json.dumps(entries, ensure_ascii=False, indent=1)])
         reply = call_json(conn, "dossier", DOSSIER_SYSTEM, prompt, "results")
         results = {r.get("id"): r for r in reply["results"] if isinstance(r, dict) and r.get("score") is not None}
         with conn:
             for idea in batch:
                 if idea in results:
-                    outcomes[apply_review(conn, rows[idea], results[idea], [r["id"] for r in queue[idea]], generation,
+                    outcomes[apply_review(conn, rows[idea], results[idea], asked[idea], generation,
                                           idea in worked, float(settings["min_elite_score"]))] += 1
                 else:
                     failed[idea] += 1
                     if failed[idea] < 2:
                         continue
-                    conn.executemany("UPDATE evidence SET verdict='skipped' WHERE id=?", [(r["id"],) for r in queue[idea]])
+                    evidence.left_out(conn, asked[idea])
+                    evidence.settle_hold(conn, idea, {})
                     conn.execute("UPDATE findings SET recheck=0 WHERE id=?", (idea,))
                 del queue[idea]
+        personal.ASK.set()  # an idea that is no longer on hold may have been waiting for its test plan
     with conn:  # follow-ups that brought no usable evidence at all are a round without improvement too
         for idea in worked:
             conn.execute("UPDATE findings SET stalled=stalled+1, reviewed_gen=? WHERE id=? AND status='elite'"
@@ -1411,23 +1450,32 @@ def review_entry(conn, row: sqlite3.Row, new: list[sqlite3.Row]) -> dict:
     d, notes = json.loads(row["data"]), json.loads(row["dossier"] or "{}")
     out = {"id": row["id"], "score": row["score"], **{k: d.get(k) for k in (
         "title", "customer", "pain", "current_workaround", "willingness_to_pay", "service_idea")}}
-    out.update({k: v for k, v in notes.items() if v})
+    out.update({k: v for k, v in notes.items() if v and not k.endswith("_from")})
+    if evidence.on_hold(row):
+        out["on_hold"] = evidence.on_hold(row)
+
     def quoted(r):
-        return {"url": r["url"], **({"year": r["year"]} if r["year"] else {}), "quote": r["quote"][:400]}
-    out["filed_evidence"] = [{"id": r["id"], "as": r["verdict"], **quoted(r)} for r in dossier_rows(conn, row["id"])[-60:]]
-    out["new_evidence"] = [{"id": r["id"], **quoted(r), **({"offered_as": r["shows"]} if r["shows"] else {})} for r in new]
+        return {"url": r["url"], **({"year": r["year"]} if r["year"] else {}), **evidence.described(r),
+                **({"doubted": True} if r["flagged"] else {}), "quote": r["quote"][:400]}
+    filed = dossier_rows(conn, row["id"])
+    out["filed_evidence"] = [{"id": r["id"], "as": r["verdict"], **quoted(r)} for i, r in enumerate(filed) if i >= len(filed) - 60 or r["flagged"]]
+    out["new_evidence"] = [{"id": r["id"], **quoted(r), **({"offered_as": r["suggests"] or r["shows"]} if r["suggests"] or r["shows"] else {})} for r in new]
     return out
 
 
-def apply_review(conn, row, result: dict, new_ids: list[int], generation: int, worked: bool, min_score: float) -> str:
+def apply_review(conn, row, result: dict, asked: list[int], generation: int, worked: bool, min_score: float) -> str:
+    """`asked`: the quotes this review had to file. Only they can be thrown out (`no`), and only by name: a quote that an
+    incomplete answer leaves out keeps its place and gets another turn."""
     known = {r["id"] for r in dossier_rows(conn, row["id"])}
     filed = set()
-    for verdict in IN_DOSSIER:
+    for verdict in (*IN_DOSSIER, "no"):
         for i in result.get(verdict) if isinstance(result.get(verdict), list) else []:
-            if isinstance(i, int) and i in known.union(new_ids) and i not in filed:
-                conn.execute("UPDATE evidence SET verdict=? WHERE id=?", (verdict, i))
+            if isinstance(i, int) and i not in filed and (i in asked or i in known and verdict != "no"):
+                conn.execute("UPDATE evidence SET verdict=?, weighed=?, left_out=0, flagged=CASE WHEN ? THEN NULL ELSE flagged END"
+                             " WHERE id=?", (verdict, generation, i in asked, i))
                 filed.add(i)
-    conn.executemany("UPDATE evidence SET verdict='no' WHERE id=?", [(i,) for i in new_ids if i not in filed])
+    evidence.left_out(conn, [i for i in asked if i not in filed])
+    evidence.settle_hold(conn, row["id"], result)
     score, before = clean_score(result["score"]), row["score"] or 0.0
     peak = score if row["recheck"] else row["peak"] if row["peak"] is not None else before  # recheck: a new start for its best score
     better = score >= peak + IMPROVEMENT
@@ -1435,8 +1483,7 @@ def apply_review(conn, row, result: dict, new_ids: list[int], generation: int, w
     stalled = 0 if better or not row["history"] else row["stalled"] + (1 if worked else 0)
     history = json.loads(row["history"] or json.dumps([[row["generation"], before]]))
     history = [h for h in history if h[0] != generation or h == history[0]] + [[generation, score]]
-    notes = {"missing": result.get("missing"), "payment": result.get("payment_note"), "competitors": result.get("competitors")}
-    notes = {k: str(v or "")[:500] for k, v in notes.items()}
+    notes = evidence.checked_notes(json.loads(row["dossier"] or "{}"), result, {r["id"]: r for r in dossier_rows(conn, row["id"])}, generation)
     stays = score >= min_score or marked(row)
     conn.execute("UPDATE findings SET score=?, reason=?, dossier=?, peak=?, stalled=?, history=?, recheck=0,"
                  " reviewed_gen=CASE WHEN ? THEN ? ELSE reviewed_gen END, status=? WHERE id=? AND status='elite'",
@@ -1479,15 +1526,16 @@ def apply_reshape(conn, row, result: dict, generation: int) -> str:
         conn.execute("UPDATE findings SET status='retired', reshape='retired', reason=? WHERE id=? AND status='elite' AND vote IS NULL",
                      (why, row["id"]))  # the person may have voted in the meantime
         return "retired"
-    evidence = {r["id"]: r for r in dossier_rows(conn, row["id"])}
+    filed = {r["id"]: r for r in dossier_rows(conn, row["id"])}
     carried, seen = [], set()
     for verdict in IN_DOSSIER:
         for i in result.get(verdict) if isinstance(result.get(verdict), list) else []:
-            if isinstance(i, int) and i in evidence and i not in seen:
-                carried.append((verdict, evidence[i]))
+            if isinstance(i, int) and i in filed and i not in seen:
+                carried.append((verdict, filed[i]))
                 seen.add(i)
     fields = {k: str(result.get(k) or "").strip() for k in ("title", "customer", "pain", "current_workaround",
                                                             "willingness_to_pay", "service_idea")}
+    fields["willingness_to_pay"] = evidence.supported(fields["willingness_to_pay"], [e["quote"] for verdict, e in carried if verdict == "payment"])
     pages = {e["url"] for verdict, e in carried if verdict != "against"}
     if action != "rewrite" or not fields["title"] or not fields["service_idea"] or len(pages) < 2:
         conn.execute("UPDATE findings SET reshape='kept' WHERE id=?", (row["id"],))
@@ -1498,9 +1546,10 @@ def apply_reshape(conn, row, result: dict, generation: int) -> str:
         "INSERT INTO findings (generation, parents, data, quotes_total, quotes_verified, verification, created_at)"
         " VALUES (?,?,?,?,?,?,?)", (generation, json.dumps([row["id"]]), json.dumps(fields, ensure_ascii=False),
                                     len(quotes), len(quotes), json.dumps(quotes, ensure_ascii=False), now_iso())).lastrowid
-    conn.executemany("INSERT OR IGNORE INTO evidence (idea, source_finding, brief_id, generation, url, quote, shows, year, matched, verdict)"
-                     " VALUES (?,?,?,?,?,?,?,?,?,?)", [(new_id, e["source_finding"], e["brief_id"], e["generation"], e["url"],
-                                                        e["quote"], e["shows"], e["year"], e["matched"], verdict) for verdict, e in carried])
+    along = ", ".join(("source_finding", "brief_id", "generation", "url", "quote", "shows", "year", "matched", *evidence.CARRIED))
+    conn.executemany(f"INSERT OR IGNORE INTO evidence (idea, verdict, {along}) SELECT ?, ?, {along} FROM evidence WHERE id=?",
+                     [(new_id, verdict, e["id"]) for verdict, e in carried])
+    evidence.regroup(conn, new_id)
     conn.execute("UPDATE findings SET reshape=? WHERE id=?", (str(new_id), row["id"]))
     return "rewritten"
 
@@ -1547,6 +1596,8 @@ def current_generation(conn) -> int:
 
 def run_generation(conn) -> None:
     gen = current_generation(conn)
+    with conn:
+        conn.execute("UPDATE generations SET rubric=? WHERE id=?", (evidence.RUBRIC_VERSION, gen))
     if not conn.execute("SELECT 1 FROM briefs WHERE generation = ?", (gen,)).fetchone():
         plan_generation(conn, gen)
     run_briefs(conn, gen)
@@ -1589,11 +1640,18 @@ def write_digest(conn) -> None:
             lines.append(f"- **Suits you:** {r['fit']:.1f}: {r['fit_reason']}")
         if marked(r):
             lines.append("- **You marked this idea as interesting**" + (f": {r['vote_note']}" if r["vote_note"] else ""))
+        if evidence.on_hold(r):
+            lines.append(f"- **On hold:** {evidence.on_hold(r)}")
+        quotes = dossier_rows(conn, r["id"])
+        if quotes:
+            counts = evidence.tally(quotes)
+            lines.append(f"- **Evidence:** {counts['pages']} pages; {evidence.in_words(counts)}"
+                         + (f"; {counts['unsorted']} quotes not sorted yet" if counts["unsorted"] else ""))
         for label, key in (("Payment", "payment"), ("Competitors", "competitors"), ("Still missing", "missing")):
             if json.loads(r["dossier"] or "{}").get(key):
-                lines.append(f"- **{label}:** {json.loads(r['dossier'])[key]}")
-        filed = [(e["verdict"], e["quote"], e["url"], e["year"]) for e in dossier_rows(conn, r["id"])] or [
-            ("need", e["quote"], e["url"], e.get("year")) for e in json.loads(r["verification"] or "[]") if e["status"] == "verified"]
+                lines.append(f"- **{label}:** {json.loads(r['dossier'])[key]}{evidence.note_origin(r, key)}")
+        filed = [(evidence.label(e), e["quote"], e["url"], e["year"]) for e in quotes] or [
+            ("not sorted yet", e["quote"], e["url"], e.get("year")) for e in json.loads(r["verification"] or "[]") if e["status"] == "verified"]
         english = translations(conn, [quote for _, quote, _, _ in filed])
         for kind, quote, link, year in filed:
             lines.append(f"  - {kind}{f' ({year})' if year else ''}: “{quote}” — {link}")

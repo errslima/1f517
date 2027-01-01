@@ -274,11 +274,24 @@ def trend(r) -> str:
     return f'<div class="small muted">{change:+.1f}</div>' if abs(change) >= 0.05 else ""
 
 
-def evidence_counts(conn) -> dict[int, tuple[int, int]]:
-    """Idea -> pages in its dossier, and quotes about payment."""
-    return {r["idea"]: (r["pages"], r["payment"]) for r in conn.execute(
-        "SELECT idea, COUNT(DISTINCT url) pages, SUM(verdict='payment') payment FROM evidence"
-        " WHERE verdict IN ('need','payment','gap','against') GROUP BY idea")}
+def evidence_counts(conn) -> dict[int, dict]:
+    """Idea -> what its dossier holds, counted per buyer or seller (evidence.tally)."""
+    import evidence
+    rows: dict[int, list] = {}
+    for r in conn.execute("SELECT e.id, e.idea, e.url, e.verdict, e.triage, e.kind, e.party, e.party_sure FROM evidence e JOIN findings f ON f.id=e.idea"
+                          f" WHERE f.status IN ('elite', 'declined') AND e.verdict IN ({','.join('?' * len(evidence.SHOWN))})", evidence.SHOWN):
+        rows.setdefault(r["idea"], []).append(r)
+    return {idea: evidence.tally(quotes) for idea, quotes in rows.items()}
+
+
+def evidence_cell(r, counts: dict | None) -> str:
+    """For the list of ideas: pages, and listed prices, budgets and purchases apart."""
+    import evidence
+    if not counts:
+        pages = len({q["url"] for q in json.loads(r["verification"] or "[]") if q["status"] == "verified"})
+        return f'{pages} page{"" if pages == 1 else "s"}<div class="muted">not sorted yet</div>'
+    lines = [*evidence.in_words(counts, more=False).split(", "), *([f"{counts['unsorted']} not sorted yet"] if counts["unsorted"] else [])]
+    return f'{counts["pages"]} page{"" if counts["pages"] == 1 else "s"}<div class="muted">{"<br>".join(map(e, lines))}</div>'
 
 
 def followed_up(conn) -> set[int]:
@@ -291,18 +304,19 @@ def vote_form(idea: int, buttons: str, hidden: str = "") -> str:
 
 def idea_table(rows, counts: dict, had: set[int], rest_after: int, rated: bool, vote_from: bool = False, insert: tuple = ()) -> str:
     """Ideas as a table. With `vote_from`, each row has buttons to vote. `insert`: (idea, html) puts a row above that idea."""
+    import evidence
     import evolver
     import personal
     out = []
     for i, r in enumerate(rows):
         d = json.loads(r["data"])
-        own_pages = len({q["url"] for q in json.loads(r["verification"] or "[]") if q["status"] == "verified"})
-        n_pages, n_payment = counts.get(r["id"], (own_pages, 0))
         missing = json.loads(r["dossier"] or "{}").get("missing")
         state = "resting" if evolver.resting(r, rest_after) else "improving" if r["id"] in had else "new"
         if r["status"] == "declined":
             state = "not for me"
         below = f'<div class="small">{"Your note" if r["vote"] else "Missing"}: {e(r["vote_note"] if r["vote"] else missing)}</div>' if (r["vote_note"] if r["vote"] else missing) else ""
+        if evidence.on_hold(r):
+            state, below = "on hold", f'<div class="small old">On hold: {e(evidence.on_hold(r))}</div>' + below
         if personal.marked(r):
             below += f'<div class="small ok">{plan_state(r)}</div>'
         fit = f'<td data-label="Suits you">{score_badge(r["fit"], 7.5, 5)}</td>' if rated else ""
@@ -319,7 +333,7 @@ def idea_table(rows, counts: dict, had: set[int], rest_after: int, rated: bool, 
         out.append(f"""<tr id="i{r['id']}"><td data-label="Score">{score_badge(r['score'])}{trend(r)}</td>{fit}
 <td class="text"><a href="{url(f'finding/{r["id"]}')}">{e(d.get('title'))}</a><div class="muted small">{e(d.get('customer'))}</div>{why}{below}</td>
 <td class="small">{e(short(r['industry'] or '–'))}<div class="muted">{e(short(r['customer_type'] or ''))}{' · ' + e(short(r['region'])) if r['region'] else ''}</div></td>
-<td class="small">{n_pages} page{'' if n_pages == 1 else 's'}<div class="muted">{n_payment} on payment</div></td><td class="small">{state}</td>{vote}</tr>""")
+<td class="small">{evidence_cell(r, counts.get(r["id"]))}</td><td class="small">{state}</td>{vote}</tr>""")
     if insert and not insert[0]:
         out.append(insert[1])
     return (f'<table class="ideas"><thead><tr><th>Score</th>{"<th>Suits you</th>" if rated else ""}<th>Opportunity</th><th>Cell</th><th>Evidence</th><th>State</th>'
@@ -328,8 +342,11 @@ def idea_table(rows, counts: dict, had: set[int], rest_after: int, rated: bool, 
 
 def plan_state(r) -> str:
     """What became of the test plan of an idea that was marked as interesting."""
+    import evidence
     import personal
     plan = json.loads(r["plan"] or "{}")
+    if evidence.on_hold(r) and ("error" in plan or not plan):
+        return "The test plan waits, because this idea is on hold"
     if "error" in plan:
         return "The test plan could not be written; its page lets you try again."
     return "Test plan ready" if plan else "Opus is writing a test plan now" if r["id"] in personal.WRITING else "A test plan is on its way"
@@ -494,9 +511,14 @@ def page_ideas(query: dict, message: str = "", error: str = "") -> str:
 
 def plan_html(r) -> str:
     """The test plan of an idea that was marked as interesting."""
+    import evidence
     plan = json.loads(r["plan"] or "{}")
     again = (f'<form method="post" action="{url("plan")}"><input type="hidden" name="idea" value="{r["id"]}">'
              f'<button class="link">{"Try again" if "error" in plan else "Write a new plan with what is known now"}</button></form>')
+    if why := evidence.on_hold(r):
+        if "error" in plan or not plan:
+            return f'<section class="card"><h2>Test plan</h2><p class="old">{plan_state(r)}: {e(why)}</p></section>'
+        again = f'<p class="old">No new plan is written while this idea is on hold: {e(why)}</p>'
     if not plan:
         return (f'<section class="card"><h2>Test plan</h2><p class="muted">{plan_state(r)}. It looks up prices, places to find customers and '
                 'rules, so this takes a few minutes. Reload this page to see it.</p></section>')
@@ -534,7 +556,96 @@ def vote_card(r) -> str:
     return f'<div class="opinion">{vote_form(r["id"], note + f"<button name=vote value=1>Interesting</button>{no}", back)}</div>'
 
 
+def hold_card(r, shown: set[int]) -> str:
+    """Why an idea is on hold, and the button to lift that."""
+    import evidence
+    if not evidence.on_hold(r):
+        return ""
+    hold = json.loads(r["hold"])
+    links = quote_links(hold["quotes"], shown)
+    state = ("A review looks at this in one of the next generations. It can end the hold or keep it." if hold["by"] == "triage" else
+             "A review looked at this and kept the hold. New evidence can still end it.")
+    return f"""<div class="hold"><div><strong>On hold since {when(hold['since'])}.</strong> {e(hold['why'])}{links}</div>
+<div class="small muted">{state} Until then no test plan is written for it. If you know better, lift the hold: these quotes can't bring it back.</div>
+<form method="post" action="{url('hold')}"><input type="hidden" name="idea" value="{r['id']}"><button class="secondary small">Lift the hold</button></form></div>"""
+
+
+def quote_links(ids: list[int], shown: set[int]) -> str:
+    """Links from a claim to the quotes it rests on, further down on the page."""
+    links = " ".join(f'<a href="#q{i}">[{n}]</a>' for n, i in enumerate([i for i in ids if i in shown], 1))
+    return f' <span class="small">{links}</span>' if links else ""
+
+
+WHERE_FOUND = {"page": "found on the page", "search_excerpt": "found in the text of a search result"}
+
+
+def quote_item(q, english: dict, buttons: bool, in_group: dict[int, int]) -> str:
+    """A quote of the dossier, with what is known about it. `in_group`: quote -> the first quote from the same buyer or seller."""
+    import evidence
+    known = []
+    if q["triage"] == "done":
+        known = [evidence.price_text(q) and f"<strong>{e(evidence.price_text(q))}</strong>", e(q["who"]), e(q["market"]), e(q["dated"])]
+        if q["id"] in in_group:
+            known.append(f'<a href="#q{in_group[q["id"]]}">same {"seller" if q["speaker"] == "seller" else "buyer or job"} as this quote</a>')
+        elif not q["party_sure"] and q["kind"] in ("budget", "purchase", "list_price") and q["party"] is not None:
+            known.append(f'perhaps from a {"seller" if q["kind"] == "list_price" else "buyer"} that is counted already')
+    elif q["triage"] == "failed":
+        known = ["could not be sorted"]
+    else:
+        known = ["not sorted yet"]
+    if q["verdict"] == "new" and q["suggests"]:
+        known.append({"need": "seems to show the need", "payment": "seems to be about payment", "gap": "seems to show a gap",
+                      "against": "seems to speak against the idea", "no": "seems to be about something else"}[q["suggests"]])
+    check = ""
+    if q["flagged"]:
+        check = '<span class="ok">You asked to check this again. A review does that in one of the next generations.</span>'
+    elif buttons:
+        check = (f'<form method="post" action="{url("check-quote")}" class="check"><input type="hidden" name="quote" value="{q["id"]}">'
+                 '<button class="link">Check this again</button></form>')
+    return (f'<li class="verified" id="q{q["id"]}">{quote_html(q["quote"], english)}<div class="small">{" · ".join(filter(None, known))}</div>'
+            f'<div class="small">✓ {WHERE_FOUND.get(q["matched"], "verified; where it was found was not recorded")} · {year_html(q["year"])}{safe_link(q["url"], q["url"])} {check}</div></li>')
+
+
+# The dossier as the page shows it: heading, kinds of money (None: all), title.
+DOSSIER_PARTS = (("against", None, "Evidence against"), ("need", None, "People with the need"), ("payment", ("purchase",), "Paid for outside work"),
+                 ("payment", ("budget",), "Asked for outside work"), ("payment", ("would_pay",), "Say they would pay"),
+                 ("payment", ("list_price",), "Listed prices: what sellers ask, not what anyone paid"),
+                 ("payment", ("vacancy",), "Jobs on the payroll: they want staff, not a service"), ("payment", ("complaint", "unknown"), "Other signs of payment"),
+                 ("gap", None, "Gaps in existing options"), ("new", None, "Waiting for a review, not counted in the score"))
+
+
+def dossier_html(r, quotes: list, english: dict) -> str:
+    """What is known about an idea: the notes of the last review, and every quote under what it proves."""
+    import evidence
+    notes, history = json.loads(r["dossier"] or "{}"), json.loads(r["history"] or "[]")
+    shown = {q["id"] for q in quotes}
+    counts = evidence.tally(quotes)
+    summary = f"{counts['pages']} page{'' if counts['pages'] == 1 else 's'}; {evidence.in_words(counts)}"
+    summary += f"; {counts['unsorted']} quotes not sorted yet" if counts["unsorted"] else ""
+    rows = f"<dt>Evidence</dt><dd>{e(summary)}</dd>" if quotes else ""
+    for label, key in (("Payment", "payment"), ("Competitors", "competitors"), ("Still missing", "missing")):
+        if notes.get(key):
+            origin = evidence.note_origin(r, key)
+            rows += (f"<dt>{label}</dt><dd>{e(notes[key])}{quote_links(notes.get(f'{key}_quotes') or [], shown)}"
+                     + (f'<span class="small old">{e(origin)}</span>' if origin else "") + "</dd>")
+    if len(history) > 1:
+        rows += "<dt>Score by generation</dt><dd>" + " → ".join(f"{s:.1f} (gen {g})" for g, s in history) + "</dd>"
+    first: dict[int, int] = {}
+    in_group: dict[int, int] = {}
+    parts = []
+    for verdict, kinds, title in DOSSIER_PARTS:
+        group = [q for q in quotes if q["verdict"] == verdict and (not kinds or ((q["kind"] if q["triage"] == "done" else None) or "unknown") in kinds)]
+        for q in group:
+            if q["party"] is not None and first.setdefault(q["party"], q["id"]) != q["id"]:
+                in_group[q["id"]] = first[q["party"]]
+        if group:
+            items = "".join(quote_item(q, english, r["status"] == "elite", in_group) for q in group)
+            parts.append(f'<h3>{title}</h3><ul class="quotes">{items}</ul>')
+    return f"<h2>Dossier</h2><dl>{rows}</dl>{''.join(parts)}" if rows or parts else ""
+
+
 def page_finding(fid: int, message: str = "", error: str = "") -> str | None:
+    import evidence
     import evolver
     import personal
     conn = evolver.db()
@@ -546,8 +657,10 @@ def page_finding(fid: int, message: str = "", error: str = "") -> str | None:
         parent_ids = json.loads(r["parents"] or "[]")
         parents = conn.execute(f"SELECT id, data, score FROM findings WHERE id IN ({','.join('?' * len(parent_ids))})",
                                parent_ids).fetchall() if parent_ids else []
-        dossier = evolver.dossier_rows(conn, fid)
-        first_quotes = json.loads(r["verification"] or "[]")
+        dossier = conn.execute(f"SELECT * FROM evidence WHERE idea=? AND verdict IN ({','.join('?' * len(evidence.SHOWN))}) ORDER BY id",
+                               (fid, *evidence.SHOWN)).fetchall()
+        in_dossier = {(q["url"], q["quote"]) for q in dossier}
+        first_quotes = [q for q in json.loads(r["verification"] or "[]") if (q["url"], q["quote"]) not in in_dossier]
         english = evolver.translations(conn, [q["quote"] for q in [*dossier, *first_quotes]] + ([brief["brief"]] if brief else []))
         rest_after = int(evolver.get_settings(conn)["rest_after"])
         children = [c for c in conn.execute("SELECT id, data, score, parents, status FROM findings WHERE parents != '[]'")
@@ -562,16 +675,14 @@ def page_finding(fid: int, message: str = "", error: str = "") -> str | None:
         ("Willingness to pay", "willingness_to_pay"), ("Service idea", "service_idea")] if d.get(key))
     if r["fit"] is not None:
         fields += f"<dt>Suits you</dt><dd>{score_badge(r['fit'], 7.5, 5)} {e(r['fit_reason'])}</dd>"
-    years = {(q["url"], q["quote"]): q["year"] for q in dossier}
-
-    def how(q):
-        return {"page": "found on the page", "search_excerpt": "found in the text of a search result"}.get(
-            dict(q).get("matched"), "verified; where it was found was not recorded")
     quotes = "".join(
-        f'<li class="{e(q["status"])}">{quote_html(q["quote"], english)}'
-        f'<div class="small">{"✓ " + how(q) if q["status"] == "verified" else "✗ " + e(q["status"])} · '
-        f'{year_html(years.get((q["url"], q["quote"])) or q.get("year"))}{safe_link(q["url"], q["url"])}</div></li>'
-        for q in first_quotes)
+        f'<li class="{e(q["status"])}">{quote_html(q["quote"], english)}<div class="small">'
+        f'{"✓ " + WHERE_FOUND.get(q.get("matched"), "verified; where it was found was not recorded") if q["status"] == "verified" else "✗ " + e(q["status"])} · '
+        f'{year_html(q.get("year"))}{safe_link(q["url"], q["url"])}</div></li>' for q in first_quotes)
+    title = "Quotes that don’t count" if dossier else "Evidence"
+    explain = '<p class="muted small">They were not found on the page they cite, or a review threw them out.</p>' if dossier else ""
+    first_html = (f'<h2>{title} <span class="muted">· {r["quotes_verified"]} of the first {r["quotes_total"]} quotes verified</span></h2>{explain}'
+                  f'<ul class="quotes">{quotes or "<li class=muted>No quotes.</li>"}</ul>') if quotes or not dossier else ""
 
     def link_list(rows):
         return ", ".join(f'<a href="{url(f"finding/{x["id"]}")}">#{x["id"]} {e(json.loads(x["data"]).get("title"))}</a>'
@@ -585,31 +696,16 @@ def page_finding(fid: int, message: str = "", error: str = "") -> str | None:
         merged = f' · rewritten as <a href="{url(f"finding/{r["reshape"]}")}">#{r["reshape"]}</a>'
     else:
         merged = ""
-    notes = json.loads(r["dossier"] or "{}")
-    history = json.loads(r["history"] or "[]")
-    dossier_html = "".join(f"<dt>{label}</dt><dd>{e(notes[key])}</dd>" for label, key in [
-        ("Payment", "payment"), ("Competitors", "competitors"), ("Still missing", "missing")] if notes.get(key))
-    if len(history) > 1:
-        dossier_html += "<dt>Score by generation</dt><dd>" + " → ".join(f"{s:.1f} (gen {g})" for g, s in history) + "</dd>"
-    dossier_html = f"<h2>Dossier</h2><dl>{dossier_html}</dl>" if dossier_html else ""
-    for key, label in (("need", "People with the need"), ("payment", "Payment"), ("gap", "Gaps in existing options"),
-                       ("against", "Evidence against")):
-        items = "".join(f'<li class="verified">{quote_html(q["quote"], english)}<div class="small">'
-                        f'✓ {how(q)} · {year_html(q["year"])}{safe_link(q["url"], q["url"])}</div></li>'
-                        for q in dossier if q["verdict"] == key)
-        if items:
-            dossier_html += f'<h3>{label}</h3><ul class="quotes">{items}</ul>'
     body = f"""<p><a href="{url('ideas')}">← Ideas</a></p>{flash_html(message, error)}
 <section class="card"><h1>{score_badge(r['score'])} {e(d.get('title'))}</h1>
 <p class="muted">#{r['id']} · generation {r['generation']} · {e(status.get(r['status'], r['status']))}{merged}
-· found {when(r['created_at'])}</p>{vote_card(r)}
+· found {when(r['created_at'])}</p>{hold_card(r, {q["id"] for q in dossier})}{vote_card(r)}
 <dl>{fields}</dl></section>
 {plan_html(r) if personal.marked(r) else ''}
 <section class="card">
 <h2>Judge</h2><p>{e(r['reason'] or '–')}</p>
-{dossier_html}
-<h2>{'First evidence' if dossier else 'Evidence'} <span class="muted">· {r['quotes_verified']} of {r['quotes_total']} quotes verified</span></h2>
-<ul class="quotes">{quotes or '<li class="muted">No quotes.</li>'}</ul>
+{dossier_html(r, dossier, english)}
+{first_html}
 <h2>Lineage</h2><dl><dt>Builds on</dt><dd>{link_list(parents)}</dd><dt>Led to</dt><dd>{link_list(children)}</dd></dl>
 {f'<h2>Worker brief <span class="muted">· {e(brief["kind"])}</span></h2><p class="small">{e(english.get(brief["brief"]) or brief["brief"])}</p>' if brief else ''}
 </section>"""
@@ -843,12 +939,41 @@ def action_plan(form: dict) -> tuple[str, str, str]:
         return "", "Which idea?", "ideas"
     conn = evolver.db()
     try:
-        with conn:
-            conn.execute("UPDATE findings SET plan=NULL, plan_at=NULL WHERE id=? AND vote=1", (int(idea),))
+        with conn:  # the present plan goes: not while an idea is on hold, because then no new one is written
+            done = conn.execute("UPDATE findings SET plan=NULL, plan_at=NULL WHERE id=? AND vote=1 AND hold IS NULL", (int(idea),)).rowcount
     finally:
         conn.close()
     personal.ASK.set()
-    return "", "", f"finding/{idea}"
+    return "", "" if done else "No new plan is written for this idea now.", f"finding/{idea}"
+
+
+def action_check_quote(form: dict) -> tuple[str, str, str]:
+    """The person wants a quote checked again."""
+    import evidence
+    import evolver
+    quote = form.get("quote", "")
+    conn = evolver.db()
+    try:
+        idea = evidence.flag(conn, int(quote)) if quote.isdigit() else None
+    finally:
+        conn.close()
+    return ("", "", f"finding/{idea}#q{quote}") if idea else ("", "That quote can't be checked again.", "ideas")
+
+
+def action_lift_hold(form: dict) -> tuple[str, str, str]:
+    import evidence
+    import evolver
+    import personal
+    idea = form.get("idea", "")
+    if not idea.isdigit():
+        return "", "Which idea?", "ideas"
+    conn = evolver.db()
+    try:
+        lifted = evidence.lift_hold(conn, int(idea))
+    finally:
+        conn.close()
+    personal.ASK.set()  # its test plan may have been waiting
+    return ("The hold is lifted.", "", f"finding/{idea}") if lifted else ("", "This idea is not on hold.", f"finding/{idea}")
 
 
 def action_claude_start() -> tuple[str, str]:
@@ -1081,6 +1206,8 @@ class Handler(BaseHTTPRequestHandler):
             "/profile": lambda: action_profile(form),
             "/vote": lambda: action_vote(form),
             "/plan": lambda: action_plan(form),
+            "/check-quote": lambda: action_check_quote(form),
+            "/hold": lambda: action_lift_hold(form),
             "/grid": lambda: action_grid(form),
             "/grid/reset": action_grid_reset,
             "/claude/start": action_claude_start,

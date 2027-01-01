@@ -88,7 +88,7 @@ class WhereItWasFound(EvidenceCase):
         with Site() as site:
             page = site.get(f"/finding/{ids['strong']}").text
         self.assertIn("where it was found was not recorded", page)
-        self.assertNotIn("found on the page", page)
+        self.assertNotIn("✓ found on the page", page)
 
 
 if __name__ == "__main__":

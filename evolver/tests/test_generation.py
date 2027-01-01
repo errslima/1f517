@@ -35,6 +35,15 @@ FOLLOW_UP = {
            ("free", "My supplier checks the till for free, so I never needed anyone.", "against")],
     LABELS: [("weather", "The weather was lovely at the market this weekend.", "no")],
 }
+# What triage makes of them; the other quotes are complaints that show the need.
+SORTED = {
+    "We paid a student €300 to sort out the till last year.": {"shows": "payment", "kind": "purchase", "amount_from": 300, "amount_to": 300, "currency": "EUR"},
+    "The label printer they sell for this jams all the time.": {"shows": "gap"},
+    "Looking for a bookkeeper to check our till every month, budget €90 a month.":
+        {"shows": "payment", "kind": "budget", "amount_from": 90, "amount_to": 90, "currency": "EUR", "unit": "month"},
+    "My supplier checks the till for free, so I never needed anyone.": {"shows": "against", "serious": True, "why": "Suppliers do it for free."},
+    "The weather was lovely at the market this weekend.": {"shows": "no", "kind": "unknown"},
+}
 TEXTS = {**{quote: page for _, quotes in FOUND.values() for page, quote in quotes},
          **{quote: page for quotes in FOLLOW_UP.values() for page, quote, _ in quotes}}
 
@@ -59,7 +68,7 @@ class Script:
 
     def replies(self) -> dict:
         return {role: self._limited(role, answer) for role, answer in (
-            ("plan", self.plan), ("worker", self.worker), ("translate", self.translate), ("judge", self.judge),
+            ("plan", self.plan), ("worker", self.worker), ("translate", self.translate), ("judge", self.judge), ("triage", self.triage),
             ("dossier", self.dossier), ("reshape", self.reshape))}
 
     def _limited(self, role, answer):
@@ -108,6 +117,10 @@ class Script:
                         "duplicate_of": pool.get(TILL) if f["title"] == AGAIN else None})
         return {"results": out}
 
+    def triage(self, prompt):
+        return {"results": [{"id": q["id"], "shows": "need", "kind": "complaint", "speaker": "customer", "different": True, **SORTED.get(q["quote"], {})}
+                            for idea in listed(prompt, "## Ideas (") for q in idea["quotes"]]}
+
     def dossier(self, prompt):
         headings = {quote: heading for quotes in FOLLOW_UP.values() for _, quote, heading in quotes}
         results = []
@@ -116,7 +129,7 @@ class Script:
             for q in idea["new_evidence"]:
                 filed.setdefault(headings.get(q["quote"], "need"), []).append(q["id"])
             results.append({"id": idea["id"], "score": 7.4 if idea["title"] == TILL else idea["score"], "reason": f"Reviewed: {idea['title']}",
-                            "missing": "a second budget", **filed})
+                            "missing": "a second budget", "hold": None, **filed})
         return {"results": results}
 
     def reshape(self, prompt):
@@ -137,6 +150,7 @@ def outcome(conn) -> dict:
                                       title.get(r["merged_into"]), [title[p] for p in json.loads(r["parents"] or "[]")])
                      for r in conn.execute("SELECT * FROM findings")},
         "evidence": sorted((title[r["idea"]], r["quote"], r["verdict"]) for r in conn.execute("SELECT * FROM evidence")),
+        "money": sorted((title[r["idea"]], r["kind"], r["amount_from"], r["triage"]) for r in conn.execute("SELECT * FROM evidence WHERE kind != 'complaint'")),
         "briefs": sorted((r["generation"], r["kind"], r["status"], r["industry"], r["customer"]) for r in conn.execute("SELECT * FROM briefs")),
         "generations": [(r["id"], r["finished_at"] is not None, r["top_score"], round(r["top10"] or 0, 6), r["assessment"])
                         for r in conn.execute("SELECT * FROM generations ORDER BY id")]}
@@ -175,7 +189,7 @@ class Generations(Case):
         self.assertEqual(got["findings"][ALLERGENS][8], [LABELS])
         till = {quote: verdict for idea, quote, verdict in got["evidence"] if idea == TILL}
         self.assertEqual(till, {
-            "The till never matches the orders at the end of the month.": "need", "We paid a student €300 to sort out the till last year.": "need",
+            "The till never matches the orders at the end of the month.": "need", "We paid a student €300 to sort out the till last year.": "payment",
             "With two shops the till totals are a mess every month.": "need", "Counting the flour stock by hand costs us a whole day.": "need",
             "Looking for a bookkeeper to check our till every month, budget €90 a month.": "payment",
             "My supplier checks the till for free, so I never needed anyone.": "against"})
@@ -208,13 +222,13 @@ class Generations(Case):
         self.assertEqual(sorted(script.judged), sorted([*FOUND, ALLERGENS]))  # nothing was judged twice
         self.assertEqual(script.count["worker"], 8)
 
-    def test_the_usage_limit_during_the_dossiers_and_reshaping(self):
+    def test_the_usage_limit_while_sorting_reviewing_or_reshaping(self):
         self.run_both()
         whole = outcome(self.conn)
-        for role in ("dossier", "reshape"):
-            with self.subTest(role=role):
+        for role, call in (("triage", 1), ("triage", 2), ("dossier", 1), ("reshape", 1)):
+            with self.subTest(role=role, call=call):
                 self.fresh()
-                self.run_both(**{role: 1})
+                self.run_both(**{role: call})
                 self.assertEqual(outcome(self.conn), whole)
 
     def fresh(self):

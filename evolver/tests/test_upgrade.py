@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from support import OLD_SCHEMA, Case, Site, fake_claude, fake_pages
+from support import OLD_SCHEMA, Case, Site, fake_claude, fake_pages, listed
 
 import evolver
 import web
@@ -86,10 +86,13 @@ class Upgrade(Case):
             judged = json.loads(prompt[prompt.index("[", prompt.index("## Findings to judge")):])
             return {"results": [{"id": f["id"], "score": 6.2, "reason": "Fine.", "industry": "Gardening", "customer": "Associations", "region": "Ireland"} for f in judged]}
 
+        def triage(prompt):
+            return {"results": [{"id": q["id"], "shows": "need", "kind": "complaint", "speaker": "customer"} for idea in listed(prompt, "## Ideas (") for q in idea["quotes"]]}
+
         def dossier(prompt):
             reviewed = json.loads(prompt[prompt.index("[", prompt.index("## Ideas to review")):])
             return {"results": [{"id": i["id"], "score": i["score"], "reason": "As before.", "need": [q["id"] for q in i["new_evidence"]]} for i in reviewed]}
-        with fake_claude({"worker": worker, "judge": judge, "dossier": dossier, "reshape": {"results": []}, "fit": {"results": []},
+        with fake_claude({"worker": worker, "judge": judge, "triage": triage, "dossier": dossier, "reshape": {"results": []}, "fit": {"results": []},
                           "translate": {"results": []}}) as calls, fake_pages({page: "We lose at least two orders every week. " * 9}):
             evolver.run_generation(self.conn)
         self.assertEqual(evolver.current_generation(self.conn), ids["generation"] + 1)

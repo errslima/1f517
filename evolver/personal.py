@@ -224,8 +224,9 @@ def write_plan(conn, row) -> None:
 
 
 def next_plan(conn) -> tuple:
-    """The idea whose test plan is next, and the seconds until it may be written. (None, None) if no plan is due."""
-    row = conn.execute("SELECT * FROM findings WHERE status='elite' AND vote=1 AND plan IS NULL ORDER BY voted_at LIMIT 1").fetchone()
+    """The idea whose test plan is next, and the seconds until it may be written. (None, None) if no plan is due. An idea on
+    hold (evidence.on_hold) waits, and doesn't keep the others waiting."""
+    row = conn.execute("SELECT * FROM findings WHERE status='elite' AND vote=1 AND plan IS NULL AND hold IS NULL ORDER BY voted_at LIMIT 1").fetchone()
     if not row:
         return None, None
     age = (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(row["voted_at"])).total_seconds()
