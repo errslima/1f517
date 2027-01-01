@@ -1695,8 +1695,7 @@ def write_digest(conn) -> None:
         quotes = dossier_rows(conn, r["id"])
         if quotes:
             counts = evidence.tally(quotes)
-            lines.append(f"- **Evidence:** {counts['pages']} pages; {evidence.in_words(counts)}"
-                         + (f"; {counts['unsorted']} quotes not sorted yet" if counts["unsorted"] else ""))
+            lines.append(f"- **Evidence:** {counts['pages']} pages; {evidence.in_words(counts)}")
         for label, key in (("Payment", "payment"), ("Competitors", "competitors"), ("Still missing", "missing")):
             if json.loads(r["dossier"] or "{}").get(key):
                 lines.append(f"- **{label}:** {json.loads(r['dossier'])[key]}{evidence.note_origin(r, key)}")

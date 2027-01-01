@@ -585,7 +585,7 @@ class Holds(EvidenceCase):
         self.sort({"Support": {"shows": "against", "serious": True, "why": "It is free."}})
         with Site() as site:
             page = site.get(f"/finding/{idea}")
-            self.assertLess(page.text.index("On hold since"), page.text.index("A monthly check of the orders."))
+            self.assertLess(page.text.index("Put on hold"), page.text.index("A monthly check of the orders."))
             self.assertEqual(page.forms("/plan"), [])
             site.post("/plan", {"idea": idea})
             self.assertIn("No new plan is written for this idea now.", site.get(f"/finding/{idea}").text)
@@ -674,9 +674,9 @@ class Backfill(EvidenceCase):
         _, best = self.older("Best", 8.5)
         _, marked = self.older("Marked", 6.0, vote=1)
         tested, in_test = self.older("Tested", 5.5)
-        closed, after = self.older("Closed", 5.2)
+        planned, after = self.older("Planned", 5.2)
         with self.conn:
-            for n, (idea, status) in enumerate(((tested, "active"), (closed, "closed")), 1):
+            for n, (idea, status) in enumerate(((tested, "active"), (planned, "draft")), 1):
                 self.conn.execute("INSERT INTO offers (id, finding_id, title, created_at, request_id) VALUES (?, ?, 'x', '', ?)", (n, idea, n))
                 self.conn.execute("INSERT INTO offer_versions (id, offer_id, revision, written_by, created_at, changed_at, request_id)"
                                   " VALUES (?, ?, 1, 'user', '', '', ?)", (n, n, n))
@@ -761,7 +761,8 @@ class Backfill(EvidenceCase):
         with Site() as site:
             self.assertIn("not sorted yet", site.get("/ideas").text)
             page = site.get(f"/finding/{ids['strong']}").text
-        self.assertIn("not sorted yet", page)
+        self.assertIn("3 quotes not sorted yet", page)
+        self.assertNotIn("no budgets", page)  # nobody looked yet
         self.assertIn("We pay € 90 a month for this.", page)
         # A quote that its finder already called a contradiction doesn't wait for the backfill.
         self.assertEqual(evidence.priority(self.conn), [ids["strong"]])

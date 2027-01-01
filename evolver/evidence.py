@@ -260,7 +260,7 @@ def tally(rows) -> dict:
     """What a dossier holds, counted per buyer or seller and not per page. `rows` are quotes of one idea. Each kind gives
     (how many for certain, how many more that may be someone already counted)."""
     filed = [r for r in rows if r["verdict"] in IN_DOSSIER]
-    return {"pages": len({r["url"] for r in filed}), "unsorted": sum(r["kind"] is None for r in filed), "waiting": sum(r["verdict"] == "new" for r in rows),
+    return {"pages": len({r["url"] for r in filed}), "quotes": len(filed), "unsorted": sum(r["kind"] is None for r in filed), "waiting": sum(r["verdict"] == "new" for r in rows),
             **{kind: tuple(map(len, parties(filed, kind))) for kind in KINDS}}
 
 
@@ -270,13 +270,17 @@ COUNTED = (("list_price", "listed price", "listed prices"), ("budget", "budget",
 
 
 def in_words(counts: dict, more: bool = True) -> str:
-    """'2 listed prices, 1 budget, no purchases'; with `more`, also how many could not be told apart."""
+    """'2 listed prices, 1 budget, no purchases, 3 quotes not sorted yet'; with `more`, also how many buyers or sellers
+    could not be told apart. Nothing is called absent while no quote was sorted."""
+    unsorted = f"{counts['unsorted']} quote{'' if counts['unsorted'] == 1 else 's'} not sorted yet"
+    if counts["unsorted"] and counts["unsorted"] == counts["quotes"]:
+        return unsorted
     parts = []
     for kind, one, many in COUNTED:
         certain, unsure = counts[kind]
         parts.append(f"{certain or 'no'} {one if certain == 1 else many}"
                      + (f" ({unsure} more, perhaps from the same {'seller' if kind == 'list_price' else 'buyer'})" if unsure and more else ""))
-    return ", ".join(parts)
+    return ", ".join(parts + [unsorted] * bool(counts["unsorted"]))
 
 
 def price_text(row) -> str:
@@ -308,10 +312,10 @@ def unweighed(row) -> bool:
 
 
 def in_test(conn) -> set[int]:
-    """Ideas that the person is trying out on real buyers, or is about to."""
+    """Ideas that the person is trying out on real buyers."""
     return {r[0] for r in conn.execute("SELECT COALESCE(f.merged_into, f.id) FROM experiments x JOIN offer_versions v ON v.id=x.version_id"
                                        " JOIN offers o ON o.id=v.offer_id JOIN findings f ON f.id=o.finding_id"
-                                       " WHERE x.status != 'closed' AND x.archived_at IS NULL")}
+                                       " WHERE x.status IN ('active', 'review')")}
 
 
 def pending(conn, older: bool = False) -> list:

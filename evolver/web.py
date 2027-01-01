@@ -290,7 +290,7 @@ def evidence_cell(r, counts: dict | None) -> str:
     if not counts:
         pages = len({q["url"] for q in json.loads(r["verification"] or "[]") if q["status"] == "verified"})
         return f'{pages} page{"" if pages == 1 else "s"}<div class="muted">not sorted yet</div>'
-    lines = [*evidence.in_words(counts, more=False).split(", "), *([f"{counts['unsorted']} not sorted yet"] if counts["unsorted"] else [])]
+    lines = evidence.in_words(counts, more=False).split(", ")
     return f'{counts["pages"]} page{"" if counts["pages"] == 1 else "s"}<div class="muted">{"<br>".join(map(e, lines))}</div>'
 
 
@@ -565,8 +565,8 @@ def hold_card(r, shown: set[int]) -> str:
     links = quote_links(hold["quotes"], shown)
     state = ("A review looks at this in one of the next generations. It can end the hold or keep it." if hold["by"] == "triage" else
              "A review looked at this and kept the hold. New evidence can still end it.")
-    return f"""<div class="hold"><div><strong>On hold since {when(hold['since'])}.</strong> {e(hold['why'])}{links}</div>
-<div class="small muted">{state} Until then no test plan is written for it. If you know better, lift the hold: these quotes can't bring it back.</div>
+    return f"""<div class="hold"><div><strong>On hold.</strong> {e(hold['why'])}{links}</div>
+<div class="small muted">Put on hold {when(hold['since'])}. {state} Until then no test plan is written for it. If you know better, lift the hold: these quotes can't bring it back.</div>
 <form method="post" action="{url('hold')}"><input type="hidden" name="idea" value="{r['id']}"><button class="secondary small">Lift the hold</button></form></div>"""
 
 
@@ -622,7 +622,6 @@ def dossier_html(r, quotes: list, english: dict) -> str:
     shown = {q["id"] for q in quotes}
     counts = evidence.tally(quotes)
     summary = f"{counts['pages']} page{'' if counts['pages'] == 1 else 's'}; {evidence.in_words(counts)}"
-    summary += f"; {counts['unsorted']} quotes not sorted yet" if counts["unsorted"] else ""
     rows = f"<dt>Evidence</dt><dd>{e(summary)}</dd>" if quotes else ""
     for label, key in (("Payment", "payment"), ("Competitors", "competitors"), ("Still missing", "missing")):
         if notes.get(key):
