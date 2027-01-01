@@ -174,6 +174,45 @@ CREATE TABLE IF NOT EXISTS calls (
   id INTEGER PRIMARY KEY, at TEXT, role TEXT, model TEXT, ok INTEGER, seconds REAL, turns INTEGER,
   cost_usd REAL, error TEXT
 );
+-- What the person offers, and what happened when they tried to sell it (experiments.py). Money in cents, time in minutes.
+-- Days (..._on) are calendar dates without a time zone; moments (..._at) are in UTC. request_id: the form that made the row,
+-- so that sending it twice makes one row.
+CREATE TABLE IF NOT EXISTS offers (
+  id INTEGER PRIMARY KEY, finding_id INTEGER, title TEXT NOT NULL, created_at TEXT NOT NULL, archived_at TEXT,
+  request_id TEXT NOT NULL UNIQUE
+);
+-- written_by: user or model. scenarios: JSON {conservative, base, optimistic}, each as economics.py takes it. sources: JSON
+-- list of texts. frozen_at: a test uses this version, so it never changes again.
+CREATE TABLE IF NOT EXISTS offer_versions (
+  id INTEGER PRIMARY KEY, offer_id INTEGER NOT NULL, revision INTEGER NOT NULL, written_by TEXT NOT NULL,
+  buyer TEXT, trigger_event TEXT, deliverable TEXT, exclusions TEXT, channel TEXT, fee_cents INTEGER,
+  currency TEXT NOT NULL DEFAULT 'EUR', turnaround TEXT, scenarios TEXT, sources TEXT,
+  created_at TEXT NOT NULL, changed_at TEXT NOT NULL, frozen_at TEXT, request_id TEXT NOT NULL UNIQUE, UNIQUE (offer_id, revision)
+);
+-- status: draft, active, review, closed. question: what the person wants to find out. rules: JSON {go, stop}.
+-- forecast: the scenarios as they were at the start. context: JSON, the idea and its place in the list at the start.
+CREATE TABLE IF NOT EXISTS experiments (
+  id INTEGER PRIMARY KEY, version_id INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'draft', started_on TEXT, review_on TEXT,
+  question TEXT, next_action TEXT, limit_minutes INTEGER, limit_cents INTEGER, target_cents INTEGER, rules TEXT, forecast TEXT,
+  context TEXT, decision TEXT, decision_reason TEXT, obstacle TEXT, closed_on TEXT, created_at TEXT NOT NULL, archived_at TEXT,
+  request_id TEXT NOT NULL UNIQUE
+);
+-- buyer_key: a label such as controller-1, the same in every test. How far someone came follows from the entries.
+CREATE TABLE IF NOT EXISTS prospects (
+  id INTEGER PRIMARY KEY, experiment_id INTEGER NOT NULL, buyer_key TEXT NOT NULL, role TEXT NOT NULL, channel TEXT, note TEXT,
+  created_at TEXT NOT NULL, request_id TEXT NOT NULL UNIQUE, UNIQUE (experiment_id, buyer_key)
+);
+-- The agreed amount, the date, payments, delivery and hours of an order are entries: see experiments.orders().
+CREATE TABLE IF NOT EXISTS orders (
+  id INTEGER PRIMARY KEY, experiment_id INTEGER NOT NULL, prospect_id INTEGER NOT NULL, buyer_key TEXT NOT NULL,
+  currency TEXT NOT NULL DEFAULT 'EUR', created_at TEXT NOT NULL, request_id TEXT NOT NULL UNIQUE
+);
+-- Entries are never changed or deleted. replaces: this entry corrects that one; only the last version counts.
+CREATE TABLE IF NOT EXISTS experiment_events (
+  id INTEGER PRIMARY KEY, experiment_id INTEGER NOT NULL, prospect_id INTEGER, order_id INTEGER, kind TEXT NOT NULL,
+  happened_on TEXT NOT NULL, entered_at TEXT NOT NULL, amount_cents INTEGER, minutes INTEGER, category TEXT, reason TEXT, note TEXT,
+  request_id TEXT NOT NULL UNIQUE, replaces INTEGER UNIQUE
+);
 """
 
 
@@ -231,6 +270,13 @@ _MIGRATIONS = {
 
 # Indexes run after the columns above, so that they can use them.
 INDEXES = """
+CREATE INDEX IF NOT EXISTS experiments_by_status ON experiments (status, review_on);
+CREATE INDEX IF NOT EXISTS experiments_by_version ON experiments (version_id);
+CREATE INDEX IF NOT EXISTS events_by_experiment ON experiment_events (experiment_id, happened_on);
+CREATE INDEX IF NOT EXISTS events_by_order ON experiment_events (order_id);
+CREATE INDEX IF NOT EXISTS orders_by_buyer ON orders (buyer_key);
+CREATE INDEX IF NOT EXISTS orders_by_experiment ON orders (experiment_id);
+CREATE INDEX IF NOT EXISTS prospects_by_buyer ON prospects (buyer_key);
 CREATE INDEX IF NOT EXISTS evidence_triage ON evidence (triage, verdict);
 """
 
@@ -257,6 +303,9 @@ def _statements(script: str):
         if sqlite3.complete_statement(part):
             yield part
             part = ""
+    rest = re.sub(r"--.*", "", part).strip()
+    if rest:  # it would be skipped, and the version number would say that all is well
+        raise sqlite3.ProgrammingError(f"no semicolon after “{rest[:80]}”")
 
 
 def _migrate(conn) -> None:
