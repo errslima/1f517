@@ -257,8 +257,9 @@ def parties(rows, kind: str) -> tuple[list[int], list[int]]:
 
 
 def tally(rows) -> dict:
-    """What a dossier holds, counted per buyer or seller and not per page. `rows` are quotes of one idea. Each kind gives
-    (how many for certain, how many more that may be someone already counted)."""
+    """What a dossier holds, counted per buyer or seller and not per page. `rows` are quotes of one idea, those that wait
+    (`new`) included. Each kind gives (how many for certain, how many more that may be someone already counted). Zero only
+    means none if nothing waits and everything was sorted: with `waiting` or `unsorted`, it is not known."""
     filed = [r for r in rows if r["verdict"] in IN_DOSSIER]
     return {"pages": len({r["url"] for r in filed}), "quotes": len(filed), "unsorted": sum(r["kind"] is None for r in filed), "waiting": sum(r["verdict"] == "new" for r in rows),
             **{kind: tuple(map(len, parties(filed, kind))) for kind in KINDS}}
@@ -270,17 +271,28 @@ COUNTED = (("list_price", "listed price", "listed prices"), ("budget", "budget",
 
 
 def in_words(counts: dict, more: bool = True) -> str:
-    """'2 listed prices, 1 budget, no purchases, 3 quotes not sorted yet'; with `more`, also how many buyers or sellers
-    could not be told apart. Nothing is called absent while no quote was sorted."""
-    unsorted = f"{counts['unsorted']} quote{'' if counts['unsorted'] == 1 else 's'} not sorted yet"
-    if counts["unsorted"] and counts["unsorted"] == counts["quotes"]:
-        return unsorted
+    """'2 listed prices, 1 budget, no purchases, 3 quotes not sorted yet, 1 quote waiting'; with `more`, also how many
+    buyers or sellers could not be told apart. Nothing is called absent while no quote was sorted and filed."""
+    open_ends = [f"{n} quote{'' if n == 1 else 's'} {what}" for n, what in ((counts["unsorted"], "not sorted yet"), (counts["waiting"], "waiting")) if n]
+    if open_ends and counts["unsorted"] == counts["quotes"]:
+        return ", ".join(open_ends)
     parts = []
     for kind, one, many in COUNTED:
         certain, unsure = counts[kind]
         parts.append(f"{certain or 'no'} {one if certain == 1 else many}"
                      + (f" ({unsure} more, perhaps from the same {'seller' if kind == 'list_price' else 'buyer'})" if unsure and more else ""))
-    return ", ".join(parts + [unsorted] * bool(counts["unsorted"]))
+    return ", ".join(parts + open_ends)
+
+
+def summary(counts: dict, more: bool = True) -> str:
+    """The same after the number of pages: '2 pages; 1 budget, …'. Without pages if no quote is filed yet."""
+    pages = f"{counts['pages']} page{'' if counts['pages'] == 1 else 's'}; " if counts["quotes"] else ""
+    return pages + in_words(counts, more)
+
+
+def counts_of(conn, idea: int) -> dict:
+    """`tally` for one idea."""
+    return tally(conn.execute(f"SELECT * FROM evidence WHERE idea=? AND verdict IN {_SHOWN_SQL}", (idea,)).fetchall())
 
 
 def price_text(row) -> str:

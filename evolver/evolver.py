@@ -579,7 +579,7 @@ def dossier_summary(conn, row: sqlite3.Row) -> dict:
     if filed:
         out.pop("quotes_verified")
         out["dossier"] = {"pages": len({r["url"] for r in filed}), **Counter(r["verdict"] for r in filed),
-                          "money": evidence.in_words(evidence.tally(filed))}
+                          "money": evidence.in_words(evidence.counts_of(conn, row["id"]))}
     if evidence.on_hold(row):
         out["on_hold"] = evidence.on_hold(row)
     out["judge"] = row["reason"]
@@ -1695,8 +1695,7 @@ def write_digest(conn) -> None:
             lines.append(f"- **On hold:** {evidence.on_hold(r)}")
         quotes = dossier_rows(conn, r["id"])
         if quotes:
-            counts = evidence.tally(quotes)
-            lines.append(f"- **Evidence:** {counts['pages']} pages; {evidence.in_words(counts)}")
+            lines.append(f"- **Evidence:** {evidence.summary(evidence.counts_of(conn, r['id']))}")
         for label, key in (("Payment", "payment"), ("Competitors", "competitors"), ("Still missing", "missing")):
             if json.loads(r["dossier"] or "{}").get(key):
                 lines.append(f"- **{label}:** {json.loads(r['dossier'])[key]}{evidence.note_origin(r, key)}")

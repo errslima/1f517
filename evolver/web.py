@@ -292,8 +292,8 @@ def evidence_cell(r, counts: dict | None) -> str:
     if not counts:
         pages = len({q["url"] for q in json.loads(r["verification"] or "[]") if q["status"] == "verified"})
         return f'{pages} page{"" if pages == 1 else "s"}<div class="muted">not sorted yet</div>'
-    lines = evidence.in_words(counts, more=False).split(", ")
-    return f'{counts["pages"]} page{"" if counts["pages"] == 1 else "s"}<div class="muted">{"<br>".join(map(e, lines))}</div>'
+    first, *lines = evidence.summary(counts, more=False).replace("; ", ", ").split(", ")
+    return f'{e(first)}<div class="muted">{"<br>".join(map(e, lines))}</div>'
 
 
 def followed_up(conn) -> set[int]:
@@ -602,6 +602,9 @@ def quote_links(ids: list[int], shown: set[int]) -> str:
     return f' <span class="small">{links}</span>' if links else ""
 
 
+# What a quote about money seems to be while it waits for a review: a price that someone asks is not a payment.
+SEEMS = {"list_price": "seems to be a listed price", "budget": "seems to be a budget for outside work", "purchase": "seems to be a purchase",
+         "would_pay": "seems to say that they would pay", "vacancy": "seems to be a job on the payroll"}
 WHERE_FOUND = {"page": "found on the page", "search_excerpt": "found in the text of a search result"}
 
 
@@ -621,7 +624,7 @@ def quote_item(q, english: dict, buttons: bool, in_group: dict[int, int], doubtf
     else:
         known = ["not sorted yet"]
     if q["verdict"] == "new" and q["suggests"]:
-        known.append({"need": "seems to show the need", "payment": "seems to be about payment", "gap": "seems to show a gap",
+        known.append({"need": "seems to show the need", "payment": SEEMS.get(q["kind"], "seems to be about money, but shows no payment"), "gap": "seems to show a gap",
                       "against": "seems to speak against the idea", "no": "seems to be about something else"}[q["suggests"]])
     check = ""
     if q["flagged"]:
@@ -638,7 +641,7 @@ DOSSIER_PARTS = (("against", None, "Evidence against"), ("need", None, "People w
                  ("payment", ("budget",), "Asked for outside work"), ("payment", ("would_pay",), "Say they would pay"),
                  ("payment", ("list_price",), "Listed prices: what sellers ask, not what anyone paid"),
                  ("payment", ("vacancy",), "Jobs on the payroll: they want staff, not a service"), ("payment", ("complaint", "unknown"), "Other signs of payment"),
-                 ("gap", None, "Gaps in existing options"), ("new", None, "Waiting for a review, not counted in the score"))
+                 ("gap", None, "Gaps in existing options"), ("new", None, "Waiting to be sorted or reviewed, not in the counts yet"))
 
 
 def dossier_html(r, quotes: list, english: dict) -> str:
@@ -646,9 +649,7 @@ def dossier_html(r, quotes: list, english: dict) -> str:
     import evidence
     notes, history = json.loads(r["dossier"] or "{}"), json.loads(r["history"] or "[]")
     shown = {q["id"] for q in quotes}
-    counts = evidence.tally(quotes)
-    summary = f"{counts['pages']} page{'' if counts['pages'] == 1 else 's'}; {evidence.in_words(counts)}"
-    rows = f"<dt>Evidence</dt><dd>{e(summary)}</dd>" if quotes else ""
+    rows = f"<dt>Evidence</dt><dd>{e(evidence.summary(evidence.tally(quotes)))}</dd>" if quotes else ""
     for label, key in (("Payment", "payment"), ("Competitors", "competitors"), ("Still missing", "missing")):
         if notes.get(key):
             origin = evidence.note_origin(r, key)

@@ -258,6 +258,45 @@ class Sorting(EvidenceCase):
         self.assertEqual(["perhaps from a buyer" in i for i in items], [False, False, True, False])
         self.assertIn(f'href="#q{ids[0]}">same buyer or job as this quote', items[1])
 
+    def test_nothing_is_called_absent_while_quotes_wait(self):
+        idea = self.idea(quotes=[("https://jobs.example/1", JOB), ("https://shop.example/prices", SELLER)], stalled=0)
+        with fake_claude({"triage": evolver.ClaudeError("overloaded"), "fit": {"results": []}}):
+            evolver.collect_evidence(self.conn)
+            evidence.sort_new(self.conn, 2)
+        with Site() as site:
+            for path in ("/", "/ideas", f"/finding/{idea}"):
+                page = site.get(path).text
+                self.assertIn("2 quotes waiting", page, path)
+                self.assertNotIn("0 pages", page, path)
+                self.assertNotIn("no budgets", page, path)
+        self.assertEqual(evidence.counts_of(self.conn, idea)["budget"], (0, 0))
+        # Once some are filed, the rest is named behind the counts: for the person, the planner and the digest.
+        self.quote(idea, "The till is never right.", verdict="need", triage="done", kind="complaint")
+        told = "no listed prices, no budgets, no purchases, 2 quotes waiting"
+        self.assertEqual(evolver.dossier_summary(self.conn, self.finding(idea))["dossier"]["money"], told)
+        evolver.write_digest(self.conn)
+        self.assertIn(f"**Evidence:** 1 page; {told}\n", (self.data / "digest.md").read_text())
+        with Site() as site:
+            self.assertIn(f"1 page; {told}<", site.get(f"/finding/{idea}").text)
+
+    def test_what_was_not_sorted_is_named_behind_the_counts(self):
+        idea = self.idea()
+        self.quote(idea, JOB, verdict="payment", triage="done", kind="budget", party=1)
+        self.quote(idea, SELLER, verdict="payment")
+        self.assertEqual(evidence.summary(evidence.counts_of(self.conn, idea)), "1 page; no listed prices, 1 budget, no purchases, 1 quote not sorted yet")
+
+    def test_a_waiting_price_does_not_read_as_a_payment(self):
+        idea = self.idea()
+        seems = {"list_price": "seems to be a listed price", "budget": "seems to be a budget for outside work", "purchase": "seems to be a purchase",
+                 "would_pay": "seems to say that they would pay", "vacancy": "seems to be a job on the payroll", "unknown": "seems to be about money, but shows no payment"}
+        for kind in seems:
+            self.quote(idea, f"{kind}: € 900", triage="done", suggests="payment", kind=kind, amount_from=900, amount_to=900, currency="EUR")
+        with Site() as site:
+            page = site.get(f"/finding/{idea}").text
+        for kind, words in seems.items():
+            item = page[page.index(f"{kind}: € 900"):]
+            self.assertIn(words, item[:item.index("</li>")])
+
     def test_the_first_of_a_kind_always_counts(self):
         """The model has nothing to compare the first quote with, so it doesn't say that it is from someone else."""
         for said, expected in (((None,), (1, 0)), ((None, True, True), (3, 0)), ((None, True, 1), (2, 0)), ((None, True, None), (2, 1)), ((None, None), (1, 1)),
@@ -662,8 +701,9 @@ class Backfill(EvidenceCase):
 
     def rest(self, replies: dict) -> list:
         """One rest, right after a generation, that the admin page cuts short once the chores are done."""
+        evolver.WAKE.clear()  # saving the settings sets it, and then a rest ends before it began
         with self.conn:
-            self.conn.execute("INSERT INTO generations (id, started_at, finished_at) VALUES (1, ?, ?)", (evolver.now_iso(), evolver.now_iso()))
+            self.conn.execute("INSERT OR REPLACE INTO generations (id, started_at, finished_at) VALUES (1, ?, ?)", (evolver.now_iso(), evolver.now_iso()))
         with fake_claude(replies) as calls, mock.patch.object(evolver, "wait", return_value=True):
             evolver.rest(self.conn)
         return calls
@@ -688,6 +728,19 @@ class Backfill(EvidenceCase):
                 self.assertEqual(evidence.sort_waiting(self.conn, 1), 1)
                 self.assertEqual(self.sorted_now() - before, set(expected))
             self.assertEqual(evidence.sort_waiting(self.conn, 1), 0)
+
+    def test_which_ideas_are_in_a_test(self):
+        ids = {status: self.idea(status) for status in ("draft", "active", "review", "closed")}
+        joined = self.idea("Joined", status="merged", merged_into=self.idea("Goes on under this one"))
+        with self.conn:
+            self.conn.execute("INSERT INTO offers (id, finding_id, title, created_at, request_id) VALUES (99, NULL, 'from nothing', '', 'x')")
+        for n, (idea, status) in enumerate([*((i, s) for s, i in ids.items()), (joined, "active"), (None, "active")], 1):
+            with self.conn:
+                offer = self.conn.execute("INSERT INTO offers (finding_id, title, created_at, request_id) VALUES (?, 'x', '', ?)", (idea, n)).lastrowid
+                version = self.conn.execute("INSERT INTO offer_versions (offer_id, revision, written_by, created_at, changed_at, request_id)"
+                                            " VALUES (?, 1, 'user', '', '', ?)", (offer, n)).lastrowid
+                self.conn.execute("INSERT INTO experiments (version_id, status, created_at, request_id) VALUES (?, ?, '', ?)", (version, status, n))
+        self.assertEqual(evidence.in_test(self.conn), {ids["active"], ids["review"], self.finding(joined)["merged_into"]})
 
     def test_it_keeps_to_its_limit_and_stops_when_asked(self):
         self.older("Busy", 7.0, 100)
@@ -730,15 +783,28 @@ class Backfill(EvidenceCase):
             evidence.sort_waiting(self.conn, 100)
         self.assertEqual([[len(i["quotes"]) for i in listed(c.prompt, "## Ideas (")] for c in calls], [[25, 15], [20]])
 
-    def test_zero_turns_it_off(self):
-        self.older("Busy", 7.0, 3)
+    def test_two_failed_calls_in_a_row_end_it_for_this_rest(self):
+        self.older("Busy", 7.0, 200)
+        failure = evolver.ClaudeError("overloaded")
+        with fake_claude({"triage": [failure, failure]}):  # a third call would fail the test
+            self.assertEqual(evidence.sort_waiting(self.conn, 200), 0)
+        self.assertEqual(len(evidence.waiting(self.conn)), 200)
+        with self.conn:
+            self.conn.execute("UPDATE evidence SET tries=0")
+        with fake_claude({"triage": [failure, self.all_need, failure, self.all_need, failure]}) as calls:
+            self.assertEqual(evidence.sort_waiting(self.conn, 200), 80)
+        self.assertEqual(len(calls), 5)
+
+    def test_the_settings_page_says_how_many(self):
+        self.older("Busy", 7.0, 12)
         with Site() as site:
             page = site.get("/settings")
             self.assertEqual(page.form("settings").fields["backfill_quotes"], "160")
-            site.submit(page.form("settings"), backfill_quotes="0")
-        self.assertEqual(evolver.get_settings(self.conn)["backfill_quotes"], 0)
-        self.assertNotIn("triage", [c.role for c in self.rest({"translate": {"results": []}})])
-        self.assertEqual(self.sorted_now(), set())
+            for number, done in ((0, 0), (5, 5), (0, 5), (4, 9)):
+                with self.subTest(number=number):
+                    site.submit(page.form("settings"), backfill_quotes=str(number))
+                    calls = self.rest({"translate": {"results": []}, "triage": self.all_need})
+                    self.assertEqual(([c.role for c in calls].count("triage"), len(self.sorted_now())), (int(number > 0), done))
 
     def test_a_rest_sorts_an_old_database_and_leaves_every_score_alone(self):
         self.old_database()
