@@ -47,6 +47,7 @@ import threading
 import time
 import traceback
 import unicodedata
+import zlib
 from collections import Counter
 from pathlib import Path
 
@@ -175,12 +176,18 @@ CREATE TABLE IF NOT EXISTS calls (
 
 
 def db() -> sqlite3.Connection:
+    """A connection to the database. Called for every page and every worker, so it only looks at the version number there;
+    when that differs from this program's, the tables are brought up to date first."""
     DATA.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DATA / "evolver.sqlite3", timeout=30)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")  # worker threads log calls on their own connections
-    conn.executescript(SCHEMA)
-    _migrate(conn)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")  # worker threads log calls on their own connections
+        if not _up_to_date(conn):
+            _migrate(conn)
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -206,17 +213,64 @@ _MIGRATIONS = {
 # Evidence verdict: new, need, payment, gap, against (in the dossier); no (not relevant), skipped (never weighed).
 IN_DOSSIER = ("need", "payment", "gap", "against")
 
+# Indexes run after the columns above, so that they can use them.
+INDEXES = """
+"""
+
+
+class SchemaError(Exception):
+    """The database could not be brought up to date."""
+
+
+def schema_version() -> int:
+    """Changes by itself whenever the tables, columns or indexes above do. SQLite keeps 31 bits of it; 0 is a database that
+    was never brought up to date."""
+    return zlib.crc32(json.dumps([SCHEMA, _MIGRATIONS, INDEXES]).encode()) & 0x7FFFFFFF or 1
+
+
+def _up_to_date(conn) -> bool:
+    return conn.execute("PRAGMA user_version").fetchone()[0] == schema_version()
+
+
+def _statements(script: str):
+    """The statements of a script one by one: executescript() would end the transaction they have to share."""
+    part = ""
+    for line in script.splitlines(keepends=True):
+        part += line
+        if sqlite3.complete_statement(part):
+            yield part
+            part = ""
+
 
 def _migrate(conn) -> None:
-    for table, columns in _MIGRATIONS.items():
-        have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
-        for col in columns:
-            if col.split()[0] not in have:
-                try:
-                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
-                except sqlite3.OperationalError:
-                    pass  # another connection added it first
-    conn.commit()
+    """Add the tables, columns and indexes that are missing. Everything happens or nothing does, and it can run any number
+    of times. Other programs and threads that come along meanwhile wait, and then find it done."""
+    doing = "waiting for other programs that use it"
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if not _up_to_date(conn):
+            doing = "creating the tables"
+            for statement in _statements(SCHEMA):
+                conn.execute(statement)
+            for table, columns in _MIGRATIONS.items():
+                have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+                for col in columns:
+                    if col.split()[0] not in have:
+                        doing = f"adding the column {col.split()[0]} to {table}"
+                        try:
+                            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
+                        except sqlite3.OperationalError as e:
+                            if "duplicate column name" not in str(e):  # there already: nothing to do
+                                raise
+            doing = "creating the indexes"
+            for statement in _statements(INDEXES):
+                conn.execute(statement)
+            conn.execute(f"PRAGMA user_version = {schema_version()}")
+        conn.commit()
+    except sqlite3.Error as e:
+        conn.rollback()
+        raise SchemaError(f"The database in {DATA} could not be brought up to date: {doing} failed ({e}). "
+                          "Nothing in it was changed.") from e
 
 
 def get_settings(conn) -> dict:
@@ -1727,6 +1781,10 @@ def main() -> None:
     top = sub.add_parser("top")
     top.add_argument("n", nargs="?", type=int, default=5)
     args = parser.parse_args()
+    try:
+        db().close()  # bring the database up to date once, before any thread uses it
+    except (SchemaError, sqlite3.Error) as e:
+        raise SystemExit(f"evolver did not start. {e}") from None
     if args.cmd == "serve":
         cmd_serve()
     elif args.cmd in ("run", "once"):
