@@ -50,10 +50,14 @@ TRIAGE_SYSTEM = (Path(__file__).parent / "prompts" / "triage.md").read_text()
 
 # --- amounts, currencies and dates ---------------------------------------------------------------------
 
-_NUMBER = re.compile(
-    r"(?<!\d)(?<!\d[.,])(\d{1,3}(?:[ '’]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d+)*)(?![\d%])(?!\s*(?:%|percent|procent|prozent|pour ?cent))"
-    r"(?:(?:(?P<thousand>\s?k|\s(?:thousand|duizend|tausend|mille|mila|mil))|(?P<million>\s?(?:mln|mio|millions?|miljoen|millionen|mill[oó]n(?:es)?|milh[oõã][eo]s?|milion[ei]))"
-    r"|(?P<vague>\s?(?:m|bn|mrd|billions?|miljard|milliarden?))(?![^\W\d_]))?", re.I)
+_NUMBER = re.compile(r"""
+    (?<!\d)(?<!\d[.,])
+    (?P<digits> \d{1,3}(?:[ '’]\d{3})+(?:[.,]\d{1,2})? | \d+(?:[.,]\d+)* )
+    (?![\d%]) (?!\s*(?:%|percent|procent|prozent|pour[ ]?cent))
+    (?: (?: (?P<thousand> \s?k | \s(?:thousand|duizend|tausend|mille|mila|mil) )
+          | (?P<million> \s?(?:mln|mio|millions?|miljoen|millionen|mill[oó]n(?:es)?|milh[oõã][eo]s?|milion[ei]) )
+          | (?P<vague> \s?(?:m|bn|mrd|billions?|miljard|milliarden?) )
+        ) (?![^\W\d_]) )?""", re.I | re.X)
 
 
 def _value(digits: str) -> float | None:
@@ -75,7 +79,7 @@ def _numbers(text: str) -> list[tuple[int, int, float]]:
     """(start, end, value) of each number in the text, whatever its separators; percentages are left out."""
     found = []
     for m in _NUMBER.finditer(text):
-        value = _value(m[1])
+        value = _value(m["digits"])
         if value is None or m["vague"]:  # "5m" can be five million or five metres
             continue
         # In "€2-3k" the first number is in thousands too.

@@ -213,6 +213,7 @@ class Sorting(EvidenceCase):
         self.assertEqual((self.row(later)["verdict"], self.row(later)["suggests"]), ("new", "payment"))
         counts = evidence.tally(self.conn.execute("SELECT * FROM evidence WHERE idea=?", (idea,)).fetchall())
         self.assertEqual((counts["list_price"], counts["budget"], counts["purchase"], counts["waiting"]), ((1, 0), (0, 0), (0, 0), 1))
+        self.assertEqual((counts["pages"], counts["unsorted"]), (2, 0))  # the quote that waits is on a third page
 
     def test_a_listed_price_shows_as_one(self):
         idea = self.idea(quotes=[("https://shop.example/prices", SELLER)])
