@@ -1,6 +1,6 @@
 """Admin pages for evolver: a dashboard of the evolution, all ideas with buttons to vote on them, a page per finding
-with its test plan, and settings (including the "Log in to Claude" button that links the subscription). Standard
-library only.
+with its test plan, and settings (including the "Log in to Claude" button that links the subscription). The pages for
+offers and tests are in web_experiments.py. Standard library only.
 
 Served behind Caddy at https://1f517.com/evolver/ (Caddy strips the prefix; EVOLVER_BASE_PATH adds it
 back to links). Everything except /health needs the admin password, stored as a salted scrypt hash in
@@ -31,6 +31,8 @@ TRUST_PROXY = os.environ.get("EVOLVER_TRUST_PROXY") == "1"
 COOKIE = "evolver_session"
 SESSION_SECONDS = 30 * 86400
 STATIC = Path(__file__).resolve().parent / "static"
+MOST_FORM = 200_000       # bytes in a form; the longest one, all fields full, stays below this
+MOST_READ = 20_000_000    # of a form that is too long, this much is read before it is refused
 
 
 # --- password ------------------------------------------------------------------------------------
@@ -183,7 +185,7 @@ def score_badge(score, high: float = 7, mid: float = 5) -> str:
 def layout(title: str, body: str, active: str = "", refresh: int | None = None) -> str:
     nav = ""
     if active:
-        links = [("", "Dashboard", "dashboard"), ("ideas", "Ideas", "ideas"), ("settings", "Settings", "settings")]
+        links = [("", "Dashboard", "dashboard"), ("experiments", "Tests", "experiments"), ("ideas", "Ideas", "ideas"), ("settings", "Settings", "settings")]
         items = "".join(f'<a href="{url(p)}"{" class=on" if active == k else ""}>{t}</a>' for p, t, k in links)
         nav = (f'<nav>{items}<form method="post" action="{url("logout")}"><button class="link">Log out</button>'
                f"</form></nav>")
@@ -335,11 +337,13 @@ def plan_state(r) -> str:
     return "Test plan ready" if plan else "Opus is writing a test plan now" if r["id"] in personal.WRITING else "A test plan is on its way"
 
 
-def page_dashboard(message: str = "", error: str = "") -> str:
+def page_dashboard(message: str = "", error: str = "", kept=None) -> str:
+    """The tests that are going on come first, then the state of the search. `kept`: a form that was refused."""
     import claude_auth
     import evolver
     import grid as gridlib
     import personal
+    import web_experiments
     conn = evolver.db()
     try:
         st = evolver.STATE
@@ -374,9 +378,14 @@ def page_dashboard(message: str = "", error: str = "") -> str:
             FROM generations g ORDER BY g.id DESC LIMIT 20""").fetchall()
         problems = conn.execute("SELECT * FROM calls WHERE ok=0 ORDER BY id DESC LIMIT 8").fetchall()
         heat = heatmap(conn, gridlib.normalize(settings["grid"]))
+        tests, has_form = web_experiments.dashboard(conn, kept)
     finally:
         conn.close()
 
+    if kept and web_experiments.SENT in tests:
+        error = ""  # it is shown in the form
+    # Reloading would wipe a form that is half filled in.
+    still = (f' · as it was at {dt.datetime.now().astimezone():%H:%M}; <a href="{url()}">reload</a>' if has_form else "")
     until = f" · until {when(st['until'])}" if st.get("until") else ""
     phase_class = "warn" if st["phase"] in ("waiting for Claude login", "Claude login needed", "paused",
                                              "usage limit reached") or st["phase"].startswith("error") else "ok"
@@ -385,7 +394,7 @@ def page_dashboard(message: str = "", error: str = "") -> str:
 <div><span class="label">Now</span><strong>{e(st['phase'])}</strong> {e(st.get('detail') or '')}{until}{login_note}</div>
 <div class="muted">since {when(st.get('since'))} · Claude {'linked' if linked else 'not linked'} ·
 searching with {"Claude's own search, because Keenable does not answer" if evolver.SERVICE['problem'] else 'Keenable'} ·
-{settings['briefs_per_gen']} workers per generation, {pause:.0f} min between generations</div></section>"""
+{settings['briefs_per_gen']} workers per generation, {pause:.0f} min between generations{still}</div></section>"""
     invite = "" if personal.about(settings) else f"""<section class="card invite"><strong>Who would run these services?</strong>
 Write a few lines about yourself. Evolver then shows how well each idea suits you, stops researching the ones that don't,
 and looks for ideas you could start. <a href="{url('settings')}#about">Fill in “About you” →</a></section>"""
@@ -422,9 +431,9 @@ and looks for ideas you could start. <a href="{url('settings')}#about">Fill in �
 <td class="num">{g['briefs']}{f' <span class="muted">({g["failed"]} failed)</span>' if g['failed'] else ''}</td>
 <td class="num">{g['found']}</td><td class="num">{g['verified']}</td><td class="num">{g['kept']}</td><td class="num">{g['merged']}</td>
 <td class="num">{f"{g['top10']:.2f}" if g['top10'] is not None else '–'}{f'<div class="small muted">{g["top10_you"]:.2f} for you</div>' if g['top10_you'] is not None else ''}</td><td class="small">{e((g['assessment'] or '')[:220])}{'…' if g['assessment'] and len(g['assessment']) > 220 else ''}</td></tr>""")
-        gen_html = ('<table><thead><tr><th>Gen</th><th>Started</th><th></th><th>Workers</th><th>Findings</th>'
+        gen_html = ('<div class="wide"><table><thead><tr><th>Gen</th><th>Started</th><th></th><th>Workers</th><th>Findings</th>'
                     '<th>Verified</th><th>In pool</th><th>Merged</th><th>Top 10 average</th><th>Assessment</th></tr></thead>'
-                    f'<tbody>{"".join(rows)}</tbody></table>')
+                    f'<tbody>{"".join(rows)}</tbody></table></div>')
     else:
         gen_html = '<p class="muted">No generations yet.</p>'
 
@@ -434,11 +443,11 @@ and looks for ideas you could start. <a href="{url('settings')}#about">Fill in �
                         for p in problems)
         prob_html = f'<section class="card"><h2>Recent problems</h2><ul class="small">{items}</ul></section>'
 
-    body = (flash_html(message, error) + status + invite + stats + assess
+    body = (flash_html(message, error) + tests + status + invite + stats + assess
             + f'<section class="card"><h2>{"Best ideas for you" if rated else "Best ideas"}</h2>{elite_html}</section>'
             + f'<section class="card"><h2>Niche grid <span class="muted">· industry × customer type</span></h2>{heat}</section>'
             + f'<section class="card"><h2>Generations</h2>{gen_html}</section>' + prob_html)
-    return layout("Dashboard", body, "dashboard", refresh=60)
+    return layout("Dashboard", body, "dashboard", refresh=None if has_form else 60)
 
 
 def page_ideas(query: dict, message: str = "", error: str = "") -> str:
@@ -537,6 +546,7 @@ def vote_card(r) -> str:
 def page_finding(fid: int, message: str = "", error: str = "") -> str | None:
     import evolver
     import personal
+    import web_experiments
     conn = evolver.db()
     try:
         r = conn.execute("SELECT * FROM findings WHERE id=?", (fid,)).fetchone()
@@ -552,6 +562,7 @@ def page_finding(fid: int, message: str = "", error: str = "") -> str | None:
         rest_after = int(evolver.get_settings(conn)["rest_after"])
         children = [c for c in conn.execute("SELECT id, data, score, parents, status FROM findings WHERE parents != '[]'")
                     if fid in json.loads(c["parents"] or "[]")]
+        offers = web_experiments.offer_links(conn, r)
     finally:
         conn.close()
     d = json.loads(r["data"])
@@ -602,7 +613,7 @@ def page_finding(fid: int, message: str = "", error: str = "") -> str | None:
     body = f"""<p><a href="{url('ideas')}">← Ideas</a></p>{flash_html(message, error)}
 <section class="card"><h1>{score_badge(r['score'])} {e(d.get('title'))}</h1>
 <p class="muted">#{r['id']} · generation {r['generation']} · {e(status.get(r['status'], r['status']))}{merged}
-· found {when(r['created_at'])}</p>{vote_card(r)}
+· found {when(r['created_at'])}</p>{vote_card(r)}{offers}
 <dl>{fields}</dl></section>
 {plan_html(r) if personal.marked(r) else ''}
 <section class="card">
@@ -1016,8 +1027,16 @@ class Handler(BaseHTTPRequestHandler):
         secure = "; Secure" if ORIGIN.startswith("https://") else ""
         return f"{COOKIE}={value}; Max-Age={max_age}; Path={BASE or '/'}/; HttpOnly; SameSite=Strict{secure}"
 
-    def form(self) -> dict:
-        length = min(int(self.headers.get("Content-Length") or 0), 20000)
+    def form(self) -> dict | None:
+        """The fields of the form that was sent; the first value if a name comes twice. None if it is too long: half a form
+        could be saved as if it was all of it."""
+        length = max(0, int(self.headers.get("Content-Length") or 0))
+        if length > MOST_FORM:
+            left = min(length, MOST_READ)
+            while left > 0 and (part := self.rfile.read(min(left, 65536))):  # a proxy that is still sending would miss the answer
+                left -= len(part)
+            self.close_connection = True
+            return None
         raw = self.rfile.read(length).decode("utf-8", "replace")
         return {k: v[0] for k, v in urllib.parse.parse_qs(raw, keep_blank_values=True).items()}
 
@@ -1041,17 +1060,23 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, page_login())
         if not valid_session(self.cookie()):
             return self.redirect("login")
-        message, error = _flash.pop(_key(self.cookie() or ""), ("", ""))
+        import web_experiments
+        session = _key(self.cookie() or "")
+        (message, error), kept = _flash.pop(session, ("", "")), web_experiments.take_kept(session)
+        query = {k: v[0] for k, v in urllib.parse.parse_qs(query).items()}
         if path == "/":
-            return self.send(200, page_dashboard(message, error))
+            return self.send(200, page_dashboard(message, error, kept))
         if path == "/ideas":
-            return self.send(200, page_ideas({k: v[0] for k, v in urllib.parse.parse_qs(query).items()}, message, error))
+            return self.send(200, page_ideas(query, message, error))
         if path == "/settings":
             return self.send(200, page_settings(message, error))
         if path.startswith("/finding/") and path[9:].isdigit():
             page = page_finding(int(path[9:]), message, error)
             if page:
                 return self.send(200, page)
+        page = web_experiments.page(path, query, message, error, kept)
+        if page:
+            return self.send(200, page)
         self.send(404, layout("Not found", '<p>Not found.</p>', "dashboard"))
 
     def do_POST(self):
@@ -1059,6 +1084,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self.same_origin():
             return self.send(403, "Forbidden", "text/plain")
         form = self.form()
+        if form is None:
+            return self.send(413, layout("Too long", '<section class="card"><h1>That was too long</h1><p>Nothing was saved. '
+                                                     f'Shorten the text and try again. <a href="{url()}">To the dashboard</a></p></section>'))
         if path == "/login":
             ip = self.client_ip()
             stored = os.environ.get("EVOLVER_ADMIN_PASSWORD_HASH", "")
@@ -1075,6 +1103,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/logout":
             end_session(self.cookie())
             return self.redirect("login", {"Set-Cookie": self.cookie_header("", 0)})
+
+        import web_experiments
+        if path in web_experiments.ACTIONS:
+            message, error, target = web_experiments.handle(path, form, _key(self.cookie() or ""))
+            _flash[_key(self.cookie() or "")] = (message, error)
+            return self.redirect(target)
 
         actions = {
             "/settings": lambda: action_settings(form),
