@@ -42,6 +42,23 @@ class Sums(unittest.TestCase):
         self.assertIsNone(work_out(self.paid, None)["surplus"])
         self.assertEqual(set(work_out({}, 6000).values()), {None})
 
+    def test_one_unknown_category_makes_only_what_needs_it_unknown(self):
+        r = work_out({"sales": 1, "fee_cents": 65000, "costs": {"delivery": 5000, "selling": None}, "minutes": {"delivery": 600}}, 6000)
+        self.assertEqual(r, {"receipts": 65000, "costs": None, "contribution": None, "minutes": 600, "per_hour": None, "surplus": None, "minimum_fee": None})
+        r = work_out({"sales": 1, "fee_cents": 65000, "costs": {"delivery": 5000}, "minutes": {"delivery": 600, "travel": None}}, 6000)
+        self.assertEqual(r, {"receipts": 65000, "costs": 5000, "contribution": 60000, "minutes": None, "per_hour": None, "surplus": None, "minimum_fee": None})
+
+    def test_charging_the_minimum_fee_reaches_the_target(self):
+        self.assertEqual(work_out({"sales": 10, "costs": {}, "minutes": {"delivery": 215}}, 7550)["minimum_fee"], 2706)  # exactly 2705.42
+        for target in (0, 5, 6000, 7550):
+            for minutes in range(1, 400, 7):
+                for costs in (0, 1, 4999):
+                    for sales in (1, 3, 7, 10):
+                        inputs = {"sales": sales, "costs": {"delivery": costs}, "minutes": {"delivery": minutes}}
+                        fee = work_out(inputs, target)["minimum_fee"]
+                        self.assertGreaterEqual(work_out({**inputs, "fee_cents": fee}, target)["surplus"], 0)
+                        self.assertLess(sales * (fee - 1), costs + economics.Fraction(minutes * target, 60))  # and no cent too high
+
     def test_no_hours_gives_no_rate(self):
         r = work_out({**self.paid, "minutes": {}}, 6000)
         self.assertEqual((r["per_hour"], r["surplus"], r["minutes"]), (None, 60000, 0))

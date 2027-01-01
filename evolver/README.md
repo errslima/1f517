@@ -34,14 +34,24 @@ To keep the search to one market, name it in the focus and list its regions in t
 
 The grid lists, the exploit share, the minimum score, the share that starts from paid work, the ideas per cell and the rounds before resting are edited on the settings page; the dashboard shows the grid as a heatmap.
 
+**Offers and tests.** A good score says that people want something, not that they will pay this person for it. To find out, an idea can be turned into an **offer** (who it is for, what they get, how they are reached, the price) and the offer into a **test** with real customers ([experiments.py](experiments.py)):
+
+- Before a test starts, the person writes down what they expect, how much time and money they will spend at most, and when they look back. The offer and the estimate are then kept as they are; changing the offer later makes a new version, and the versions are shown side by side.
+- During the test they write down what happens: who was contacted (under a label, not a name), talks, prices quoted, reasons for a no, orders, payments, refunds, delivery, hours and costs. Nothing is ever changed or deleted. A correction is a new version of an entry, and the old one stays in the history.
+- Every result follows from those entries ([economics.py](economics.py)): what came in, what is left after costs, what that is per hour, what is left after paying each hour at the wanted rate, and the lowest price that would have covered it. What was not filled in stays "unknown". A result is provisional until the test is over, every order is settled and the person confirmed that all hours and costs are in.
+- At the review they decide: repeat it, change the offer, change the channel, or stop. A date that passes only gives a reminder. Money, hours and costs can be added after closing.
+
+All of this is the person's own record. It uses no model calls, works without a Claude login, and the search doesn't read it. Amounts are in euros, without VAT and before tax.
+
 It runs on a Claude subscription through the Claude Code CLI. When the plan's usage limit is reached, it sleeps until the reset time and resumes where it stopped. Everything is stored in SQLite.
 
 ## Admin pages
 
 `evolver.py serve` runs the loop and password-protected admin pages ([web.py](web.py)):
 
-- **Dashboard**: what the loop is doing now, totals, the latest assessment, the best ideas, every generation, recent problems.
-- **Ideas**: every idea in the pool, with buttons to vote. Each has its own page with its dossier, test plan and lineage.
+- **Dashboard**: the test that is going on, with a form to write down what happened; what the loop is doing now, totals, the latest assessment, the best ideas, every generation, recent problems.
+- **Tests** ([web_experiments.py](web_experiments.py)): all offers and tests. An offer has its versions side by side; a test has its people, orders, result and history.
+- **Ideas**: every idea in the pool, with buttons to vote. Each has its own page with its dossier, test plan and lineage, and a button to make an offer of it.
 - **Settings**: **Log in to Claude** links the subscription. The server runs the official `claude setup-token` in a pseudo-terminal ([claude_auth.py](claude_auth.py)), shows its claude.ai sign-in link, and types in the code you paste back; the one-year token it prints is stored with mode 0600 in the data directory. Also: the description of the person, the search key, focus, workers per generation, concurrency, interval, pause/resume, start now.
 
 The admin password is a salted scrypt hash in `EVOLVER_ADMIN_PASSWORD_HASH` (see `deploy/set-admin-password.sh`).
@@ -57,6 +67,16 @@ python3 evolver.py top [N]   # the best ideas with their evidence
 ```
 
 `data/digest.md` is rewritten after every generation.
+
+The database is brought up to date when the program starts, in one step that is either done completely or not at all. Changes only add tables, columns and indexes, so an earlier version of the program can still open it. If it fails, the program stops with a message and leaves the database as it was.
+
+## Tests
+
+```
+python3 -W error -m unittest discover -s tests
+```
+
+They need nothing but Python 3.12: no login, no internet and no real data. [tests/support.py](tests/support.py) gives each test a database of its own, scripted answers from Claude, made-up web pages and the admin pages on a local port. A test that tries to reach another machine or to start Claude fails.
 
 ## Settings (environment variables)
 
@@ -76,5 +96,6 @@ The first four can also be changed on the settings page, which takes precedence.
 
 ## Known limits
 
+- A test has one currency (euros), and the days in it follow the clock of the server.
 - Many sites (Reddit, Trustpilot, G2, Capterra, Stack Exchange, Upwork, several job boards and forums) don't allow automated reading. They can only be quoted from the passages in the search results.
 - Those passages are checked for the quote, not against the live page, so open the link before relying on one. Their year is known only if the search result gives one.

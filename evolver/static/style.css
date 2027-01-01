@@ -10,7 +10,7 @@
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
-header { display: flex; align-items: center; gap: 24px; padding: 12px 24px; border-bottom: 1px solid var(--line); background: var(--card); }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 24px; padding: 12px 24px; border-bottom: 1px solid var(--line); background: var(--card); }
 .brand { font-weight: 700; color: var(--ink); text-decoration: none; letter-spacing: .02em; }
 nav { display: flex; align-items: center; gap: 16px; flex: 1; }
 nav a { color: var(--muted); text-decoration: none; padding: 4px 0; border-bottom: 2px solid transparent; }
@@ -41,10 +41,10 @@ dl { display: grid; grid-template-columns: 180px 1fr; gap: 6px 16px; margin: 0; 
 blockquote { margin: 0 0 4px; padding: 6px 12px; border-left: 3px solid var(--line); }
 .quotes li.verified blockquote { border-left-color: var(--good); }
 .quotes .english { margin: 0 0 4px; padding: 0 12px 2px 15px; }
-form.stack { display: grid; gap: 14px; }
+form.stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
 label { display: grid; gap: 4px; font-weight: 550; }
-input, textarea { font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); width: 100%; }
-label input, label textarea, label .muted { font-weight: 400; }
+input, textarea, select { font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); width: 100%; }
+label input, label textarea, label select, label .muted { font-weight: 400; }
 .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; } .row > label { flex: 1; min-width: 180px; }
 form.inline { display: flex; gap: 8px; } form.inline input { flex: 1; }
 button, .button { font: inherit; font-weight: 600; padding: 8px 16px; border-radius: 8px; border: 1px solid var(--accent);
@@ -112,3 +112,55 @@ table.heat td.h0 .n { margin: 0; }
 .n-demo { opacity: 1; font-weight: 600; margin: 0 -4px 0 4px; }
 .grid4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
 .grid4 textarea { font-size: 13px; }
+/* offers and tests */
+.title { font-size: 20px; margin: 2px 0 12px; } .title a { color: inherit; } .title .muted { font-size: 14px; font-weight: 400; }
+.label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+.lead { border-left: 4px solid var(--accent); } .lead h3 { font-size: 15px; margin: 18px 0 10px; }
+.lines { white-space: pre-wrap; overflow-wrap: anywhere; }
+.actions { align-items: center; margin-top: 16px; } .button.secondary { background: transparent; color: var(--accent); }
+.due { color: var(--warn); } .due-text { margin-bottom: 0; } .due-text + ul { margin-top: 4px; }
+.due-note { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; background: var(--warn-bg); border: 1px solid var(--warn); border-radius: 8px; padding: 10px 14px; margin-bottom: 14px; }
+.limits { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px 24px; margin: 16px 0 10px; }
+.limit .label { display: block; } .limit progress { display: block; width: 100%; height: 8px; margin-top: 4px; accent-color: var(--accent); }
+.limit.over strong { color: var(--bad); } .limit.over progress { accent-color: var(--bad); }
+.plain button { margin-top: 2px; } dl + form.plain { display: block; margin-top: 14px; } .next { margin-top: 12px; } .next form { margin-top: 12px; }
+fieldset { border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px 14px; margin: 0; min-width: 0; display: grid; gap: 8px; } legend { font-weight: 650; padding: 0 4px; }
+fieldset h3 { font-size: 14px; margin: 10px 0 0; } fieldset p { margin: 0; } fieldset h3 .muted { font-weight: 400; } form.stack > p { margin: 0; }
+.small-fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 10px; align-items: end; } .small-fields label { font-weight: 400; font-size: 14px; }
+label.tick { display: flex; align-items: flex-start; gap: 8px; font-weight: 400; } label.tick input { width: auto; margin: 4px 0 0; flex: none; }
+.chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; } .chips .label { flex: 0 0 90px; }
+.chips label { display: inline-flex; align-items: center; gap: 6px; font-weight: 500; font-size: 14px; border: 1px solid var(--line); border-radius: 999px; padding: 6px 12px; cursor: pointer; }
+.chips input { width: auto; margin: 0; }
+.review .chips .label { flex-basis: auto; margin-right: 6px; }
+@supports selector(:has(*)) {
+  .chips label { position: relative; } .chips input { position: absolute; opacity: 0; inset: 0; cursor: pointer; }
+  .chips label:has(input:checked) { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  .chips label:has(input:focus-visible) { outline: 2px solid var(--ink); outline-offset: 2px; }
+  /* only the fields that the chosen kind of entry needs (web_experiments.FIELDS) */
+  .log .f { display: none; }
+  .log:has([value=time]:checked) :is(.f-long, .f-time_for, .f-about), .log:has([value=cost]:checked) :is(.f-amount, .f-cost_for, .f-about),
+  .log:has([value=approach]:checked) .f-who, .log:has([value=conversation]:checked) :is(.f-who, .f-topics), .log:has([value=quote]:checked) :is(.f-who, .f-amount),
+  .log:has([value=rejection]:checked) :is(.f-who, .f-reason), .log:has([value=introduction]:checked) .f-who, .log:has([value=order]:checked) :is(.f-who, .f-amount),
+  .log:has([value=payment]:checked) :is(.f-order, .f-payment, .f-amount), .log:has([value=refund]:checked) :is(.f-order, .f-amount),
+  .log:has([value=delivered]:checked) .f-order, .log:has([value=cancelled]:checked) .f-order { display: grid; }
+}
+.f-who { gap: 10px; } .f.row { grid-template-columns: 1fr 1fr; } .log .row > label { min-width: 0; } .log .row > .when { flex: 0 0 160px; }
+@media (min-width: 701px) { .log { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; align-items: end; } .log > :is(.chips, .row, .f-who, .f-topics, p):not(.f-long) { grid-column: 1 / -1; } }
+.new { border: 1px dashed var(--line); border-radius: 8px; padding: 8px 14px; } .new > summary { font-weight: 500; font-size: 14px; } .new label { margin-bottom: 6px; }
+#sent { scroll-margin-top: 20px; }
+.list { list-style: none; margin: 0; padding: 0; } .list > li { padding: 10px 0; border-top: 1px solid var(--line); } .list > li:first-child { border-top: 0; }
+.history > li { display: flex; gap: 14px; } .history .day { flex: 0 0 170px; padding-top: 1px; } .history > li > div { min-width: 0; }
+.history .gone > div { text-decoration: line-through; color: var(--muted); } .history .gone a { display: inline-block; text-decoration: underline; }
+.stage { font-size: 12px; font-weight: 600; border: 1px solid currentColor; border-radius: 999px; padding: 1px 8px; color: var(--muted); white-space: nowrap; vertical-align: 2px; }
+.s-qualified, .s-quoted, .s-talked { color: var(--mid); } .s-ordered { color: var(--good); } .s-said_no, .s-called_off { color: var(--bad); }
+.small-stats { grid-template-columns: repeat(auto-fit, minmax(90px, 1fr)); gap: 8px; } .small-stats > div { background: var(--bg); padding: 8px 10px; } .small-stats .num { font-size: 20px; }
+.wide { overflow-x: auto; } .side th[scope=row] { text-transform: none; letter-spacing: 0; font-size: 14px; font-weight: 500; color: var(--muted); }
+.side { max-width: 640px; } .side th.num { text-align: right; } .side td.num { white-space: nowrap; } .side .sum > * { font-weight: 650; color: var(--ink); } .side td.minus { color: var(--bad); }
+.versions { min-width: 560px; max-width: none; } .versions th[scope=col] { text-transform: none; letter-spacing: 0; font-size: 14px; } .versions td.changed { background: var(--warn-bg); }
+form.plain { display: inline; } form.stack + form.stack { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); } .actions + dl, .actions + p { margin-top: 16px; }
+.review dl { margin-bottom: 16px; } form + details, .wide + details { margin-top: 16px; } ul + form.plain { display: block; margin-bottom: 14px; } .nowrap { white-space: nowrap; } input[type=date] { color-scheme: light dark; }
+@media (max-width: 700px) {
+  header { padding: 10px 14px; } nav { gap: 14px; flex-basis: 100%; } .chips .label { flex-basis: 100%; }
+  .history > li { display: block; } .side th, .side td { padding: 7px 6px; } .lead dl { gap: 0; } .lead dd { margin-bottom: 8px; }
+  .new .row { display: grid; } .versions { min-width: 0; } .versions td, .versions th[scope=col] { min-width: 104px; font-size: 13px; overflow-wrap: anywhere; } .versions th[scope=row] { min-width: 76px; font-size: 13px; }
+}
